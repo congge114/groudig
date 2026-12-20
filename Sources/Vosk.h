@@ -1,0 +1,12 @@
+typedef struct VoskModel VoskModel;
+typedef struct VoskRecognizer VoskRecognizer;
+void vosk_set_log_level(int);
+VoskModel *vosk_model_new(const char *);
+void vosk_model_free(VoskModel *);
+VoskRecognizer *vosk_recognizer_new(VoskModel *,float);
+VoskRecognizer *vosk_recognizer_new_grm(VoskModel *,float,const char *);
+void vosk_recognizer_free(VoskRecognizer *);
+int vosk_recognizer_accept_waveform_s(VoskRecognizer *, const short *, int);
+const char *vosk_recognizer_partial_result(VoskRecognizer *);
+const char *vosk_recognizer_result(VoskRecognizer *);
+const char *vosk_recognizer_final_result(VoskRecognizer *);

@@ -1,0 +1,1522 @@
+import SwiftUI
+import AppKit
+
+final class StripPress:ObservableObject {
+    enum Part {case orb,bar}
+    @Published var part:Part?
+    private var started=0.0
+    private var release:Task<Void,Never>?
+    func begin(_ target:Part){
+        release?.cancel()
+        started=now()
+        part=target
+    }
+    func end(){
+        guard part != nil else {return}
+        release?.cancel()
+        let delay=max(0,0.085-(now()-started))
+        release=Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds:UInt64(delay*1e9))
+            if !Task.isCancelled {self?.part=nil}
+        }
+    }
+}
+
+private extension View {
+    func pressedShape(_ down:Bool,stretch:CGFloat,compression:CGFloat)->some View {
+        scaleEffect(x:down ? stretch:1,y:down ? compression:1)
+            .offset(y:down ? 1:0)
+            .animation(down ? .easeOut(duration:0.085):.spring(response:0.26,dampingFraction:0.68),value:down)
+    }
+}
+
+private struct StripGlass:NSViewRepresentable {
+    func makeNSView(context:Context)->NSVisualEffectView {
+        let glass=NSVisualEffectView()
+        glass.blendingMode = .behindWindow
+        glass.material = .hudWindow
+        glass.appearance=NSAppearance(named:.darkAqua)
+        glass.state = .active
+        glass.wantsLayer=true
+        glass.layer?.cornerRadius=18
+        glass.layer?.masksToBounds=true
+        return glass
+    }
+    func updateNSView(_ view:NSVisualEffectView,context:Context){}
+}
+
+final class VoiceStrip:NSPanel {
+    private let press=StripPress()
+    override func sendEvent(_ event:NSEvent){
+        switch event.type {
+        case .leftMouseDown:
+            let point=event.locationInWindow
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                if !voiceOnly || point.y<=30 {press.begin(.bar)}
+                else if hypot(point.x-frame.width/2,point.y-49)<=24 {press.begin(.orb)}
+            }
+        case .leftMouseUp,.leftMouseDragged:press.end()
+        default:break
+        }
+        super.sendEvent(event)
+    }
+    private let pointer=ActionPointer.desktop
+    private let lyrics=LiveLyrics()
+    private lazy var commandBar=CommandBarPanel(
+        onSubmit:{ [weak self] text in self?.handleTextCommand(text) },
+        onCancel:{ [weak self] in self?.hideCommandBar() },
+        onVoiceMode:{ [weak self] in self?.switchInputMode(.voice) }
+    )
+    private var previousAppBeforeBar:NSRunningApplication?
+    private(set) var isDismissedToDock=false
+    private static let lyricsKey="GroudigShowLyrics"
+    var showLyrics=UserDefaults.standard.object(forKey:VoiceStrip.lyricsKey) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(showLyrics,forKey:Self.lyricsKey)
+            if !showLyrics {lyrics.clear()}
+        }
+    }
+    private static let locationKey = "GroudigVoiceStrip"
+    private static let styleKey="GroudigVoiceOnly"
+    private var voiceOnly=UserDefaults.standard.object(forKey:VoiceStrip.styleKey) as? Bool ?? true
+    private let session:Session
+    private let showPanel:()->Void
+    override var canBecomeKey:Bool { false }
+    override var canBecomeMain:Bool { false }
+
+    init(session:Session, showPanel:@escaping ()->Void) {
+        self.session=session
+        self.showPanel=showPanel
+        super.init(contentRect:NSRect(x:0,y:0,width:240,height:36),
+                   styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        title="Groudig 语音浮窗"
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle,.stationary]
+        isFloatingPanel=true
+        hidesOnDeactivate=false
+        isReleasedWhenClosed=false
+        isOpaque=false
+        backgroundColor = .clear
+        hasShadow=true
+        animationBehavior = .none
+        session.taskChanged={ [weak self] label in
+            guard let self,self.voiceOnly,let display=self.screen ?? NSScreen.main else {return}
+            let size=VoiceOnlyView.size(for:label)
+            guard size != self.frame.size else {return}
+            self.snap?.cancel()
+            let origin=self.topOrigin(self.position,on:display,size:size)
+            self.setFrame(NSRect(origin:origin,size:size),display:true)
+            self.invalidateShadow()
+        }
+        pointer.startDesktop()
+        pointer.onStep={ [weak session,weak self] label,index,count,point in
+            self?.lyrics.avoidClick(point)
+            let step=count>1 ? "\(index)/\(count) · " : ""
+            session?.showTask(step+"正在点击 "+label)
+        }
+        lyrics.onDismiss={ [weak session] number in session?.dismissReply(number) }
+        session.captionChanged={ [weak self] text,turn,seconds in
+            guard let self,self.showLyrics else {return}
+            if text.isEmpty {self.lyrics.clear()}
+            else {self.lyrics.show(text,turn:turn,screen:self.screen,seconds:seconds)}
+        }
+        session.desktopAction={ [weak self] app,words,he,initial in
+            guard let self else {throw Problem("浮窗已关闭")}
+            return try await self.planDesktop(app,words:words,he:he,initial:initial)
+        }
+        session.visualClick={ [weak self] app,words,client in
+            guard let self else {throw Problem("浮窗已关闭")}
+            if let blocked=PrivacyShield.shared.blockReason(app:app,windowTitle:self.activeWindowTitle(for:app)) {
+                self.session.log("隐私保护已拦截单次视觉截屏","lock.shield.fill")
+                return blocked
+            }
+            return try await self.pointer.look(app,task:words,he:client,from:self.frame){labels in
+                self.session.showTask("待确认点击 "+labels.joined(separator:" → "))
+                let alert=NSAlert()
+                alert.messageText="确认在"+(app.localizedName ?? "目标窗口")+"中点击？"
+                alert.informativeText=words+"\n"+labels.joined(separator:" → ")
+                alert.addButton(withTitle:"取消")
+                alert.addButton(withTitle:"执行")
+                NSApp.activate(ignoringOtherApps:true)
+                return alert.runModal() == .alertSecondButtonReturn
+            }
+        }
+        session.pressButtons={ [weak self] app,buttons in
+            guard let self else {throw Problem("浮窗已关闭")}
+            try await self.pointer.press(in:app,labels:buttons,from:self.frame)
+        }
+        session.pointToApplication={ [weak self] target in
+            guard let self else {return}
+            self.pointer.point(to:target,from:self.frame)
+        }
+        session.onSwitchMode={ [weak self] mode in
+            self?.switchInputMode(mode)
+        }
+        session.onDismissToDock={ [weak self] in
+            self?.dismissToDock()
+        }
+        session.onUndoLast={ [weak self] in
+            guard let self else {throw Problem("浮窗已关闭")}
+            return try await self.undoLastAction()
+        }
+        TeachCoach.shared.onStatus={ [weak session] text in
+            session?.showTask(text)
+        }
+        TeachCoach.shared.onCaption={ [weak session] text in
+            session?.publishExternalCaption(text,speak:true)
+        }
+        TeachCoach.shared.onFinished={ [weak session] reason in
+            guard let session else {return}
+            session.showTask("")
+            if !reason.isEmpty {
+                session.status=reason
+                session.log(reason,"graduationcap")
+            }
+        }
+        TeachCoach.shared.onRequestNextStep={ [weak self] goal,completed,stepIndex,app in
+            guard let self else {return .stop(reason:"浮窗已关闭")}
+            return try await self.requestNextTeachStep(goal:goal,completedSteps:completed,stepIndex:stepIndex,app:app)
+        }
+        let restored=setFrameUsingName(Self.locationKey,force:true)
+        if restored {
+            if let saved=UserDefaults.standard.string(forKey:Self.slotKey),let slot=Slot(rawValue:saved) {
+                position=slot
+            } else if let screen {position=nearest(frame.midX,on:screen)}
+        }
+        installStyle()
+    }
+
+    func orbAnchorOnScreen()->CGPoint {
+        if voiceOnly {
+            return CGPoint(x:frame.midX,y:frame.maxY-31)
+        }
+        return CGPoint(x:frame.midX,y:frame.midY)
+    }
+
+    func presentFromDock(openTextBar:Bool=false,resumeMic:Bool=false){
+        let display=screen ?? NSScreen.main ?? NSScreen.screens.first
+        if let display {
+            setFrameOrigin(topOrigin(position,on:display,size:frame.size))
+        }
+        isDismissedToDock=false
+        alphaValue=0
+        orderFrontRegardless()
+        let target=orbAnchorOnScreen()
+        pointer.homeAnchor=target
+        HexFlight.shared.flyIn(to:target,on:display,onProgress:{ [weak self] progress in
+            guard let self else {return}
+            if progress>=0.76 {
+                self.alphaValue=min(1,CGFloat((progress-0.76)/0.24))
+            }
+        }){ [weak self] in
+            guard let self else {return}
+            self.alphaValue=1
+            self.orderFrontRegardless()
+            if openTextBar {
+                self.session.stopListeningForTextMode()
+                self.showCommandBar()
+            } else if resumeMic && !self.session.micOn && self.session.model != nil {
+                self.session.start()
+            }
+        }
+    }
+
+    func dismissToDock(completion:(()->Void)?=nil){
+        guard !isDismissedToDock else {completion?();return}
+        isDismissedToDock=true
+        let start=orbAnchorOnScreen()
+        let display=screen ?? NSScreen.main ?? NSScreen.screens.first
+        commandBar.orderOut(nil)
+        lyrics.clear()
+        session.cancel()
+        pointer.hideImmediately()
+        orderOut(nil)
+        HexFlight.shared.flyOut(from:start,on:display,completion:completion)
+    }
+
+    func switchInputMode(_ mode:Helium.InputMode){
+        if isDismissedToDock {
+            presentFromDock(openTextBar:mode == .text,resumeMic:mode == .voice)
+            return
+        }
+        switch mode {
+        case .text:
+            session.stopListeningForTextMode()
+            showCommandBar()
+            session.showModeMessage("已切换到文字模式，请直接输入指令。")
+        case .voice:
+            hideCommandBar()
+            if !session.micOn && session.model != nil {
+                session.start()
+            }
+            session.showModeMessage("已切回语音模式，请直接说话。")
+        }
+    }
+
+    private func showCommandBar(){
+        let pausedForSteer=session.appBusy && session.pauseForSteering(reason:"已暂停 · 输入插话或纠偏")
+        let front=NSWorkspace.shared.frontmostApplication
+        if front?.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousAppBeforeBar=front
+        }
+        commandBar.show(below:frame,steering:pausedForSteer || session.steeringPaused)
+    }
+
+    func toggleCommandBar(){
+        if isDismissedToDock {
+            presentFromDock(openTextBar:true)
+            return
+        }
+        if commandBar.isVisible {
+            hideCommandBar()
+        } else {
+            showCommandBar()
+        }
+    }
+    func hideCommandBar(){
+        commandBar.orderOut(nil)
+        if let prev=previousAppBeforeBar,!prev.isTerminated {
+            prev.activate()
+        }
+        if session.steeringPaused {
+            session.resumePausedTask()
+        }
+    }
+    private func handleTextCommand(_ text:String){
+        commandBar.orderOut(nil)
+        if let prev=previousAppBeforeBar,!prev.isTerminated {
+            prev.activate()
+        }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds:90_000_000)
+            self?.session.submitText(text)
+        }
+    }
+
+    private func confirmAction(title:String,detail:String,actionTitle:String="执行",reason:String?=nil)->Bool {
+        if session.autoExecute && reason==nil {return true}
+        session.showTask("待确认 · "+title)
+        let alert=NSAlert()
+        alert.messageText=reason.map{"\(title)（\($0)）"} ?? title
+        alert.informativeText=detail
+        alert.addButton(withTitle:"取消")
+        alert.addButton(withTitle:actionTitle)
+        NSApp.activate(ignoringOtherApps:true)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    private func resolveAppURL(_ rawName:String)->URL? {
+        let name=rawName.trimmingCharacters(in:.whitespacesAndNewlines)
+        let aliases:[String:[String]]=[
+            "系统设置":["System Settings","系统设置"],
+            "设置":["System Settings","系统设置"],
+            "备忘录":["Notes","备忘录"],
+            "计算器":["Calculator","计算器"],
+            "日历":["Calendar","日历"],
+            "时钟":["Clock","时钟"],
+            "地图":["Maps","地图"],
+            "文本编辑":["TextEdit","文本编辑"],
+            "提醒事项":["Reminders","提醒事项"],
+            "浏览器":["Safari","Safari浏览器"],
+            "safari浏览器":["Safari","Safari浏览器"],
+            "访达":["Finder","访达"],
+            "终端":["Terminal","终端"],
+            "邮件":["Mail","邮件"],
+            "信息":["Messages","信息"],
+            "音乐":["Music","音乐"],
+            "照片":["Photos","照片"],
+            "微信":["WeChat","微信"],
+            "chrome":["Google Chrome","Chrome"]
+        ]
+        var candidates=[name]
+        if let mapped=aliases[name.lowercased()] {candidates+=mapped}
+        for candidate in candidates {
+            if let running=NSWorkspace.shared.runningApplications.first(where:{
+                ($0.localizedName ?? "").caseInsensitiveCompare(candidate) == .orderedSame
+            })?.bundleURL {return running}
+            for base in ["/Applications","/System/Applications","/System/Applications/Utilities",NSHomeDirectory()+"/Applications"] {
+                let url=URL(fileURLWithPath:base).appendingPathComponent(candidate+".app")
+                if FileManager.default.fileExists(atPath:url.path) {return url}
+            }
+        }
+        return nil
+    }
+
+    private func activeWindowTitle(for app:NSRunningApplication?)->String {
+        guard let app,!app.isTerminated else {return ""}
+        let pid=app.processIdentifier
+        let appEl=AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl,0.2)
+        for key in [kAXFocusedWindowAttribute,kAXMainWindowAttribute] {
+            var winRef:CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl,key as CFString,&winRef) == .success,
+               let winRef,CFGetTypeID(winRef) == AXUIElementGetTypeID() {
+                var titleRef:CFTypeRef?
+                if AXUIElementCopyAttributeValue(winRef as! AXUIElement,kAXTitleAttribute as CFString,&titleRef) == .success,
+                   let title=titleRef as? String,!title.isEmpty {
+                    return title
+                }
+            }
+        }
+        if let rows=CGWindowListCopyWindowInfo([.optionOnScreenOnly,.excludeDesktopElements],kCGNullWindowID) as? [[String:Any]] {
+            for row in rows where row[kCGWindowOwnerPID as String] as? pid_t == pid && row[kCGWindowLayer as String] as? Int == 0 {
+                if let name=row[kCGWindowName as String] as? String,!name.isEmpty {return name}
+            }
+        }
+        return ""
+    }
+
+    private func privacyBlockReason(for app:NSRunningApplication?)->String? {
+        let selfPID=ProcessInfo.processInfo.processIdentifier
+        let candidate:NSRunningApplication? = {
+            if let app,app.processIdentifier != selfPID {return app}
+            if let front=NSWorkspace.shared.frontmostApplication,front.processIdentifier != selfPID {return front}
+            return nil
+        }()
+        return PrivacyShield.shared.blockReason(app:candidate,windowTitle:activeWindowTitle(for:candidate))
+    }
+
+    private func prepareModelImage(for snap:DesktopSnapshot)->(data:Data,mimeType:String) {
+        if let rendered=try? VisualGrounding.renderSetOfMark(
+            image:snap.cgImage,
+            bounds:snap.cgRect,
+            points:snap.points,
+            roles:snap.hits.map(\.role)
+        ) {
+            return rendered
+        }
+        return (snap.imageData,snap.mimeType)
+    }
+
+    private func buildOverlays(from items:[Helium.AnnotationSpec],snap:DesktopSnapshot,zoom:ZoomRegion?)->[ScreenAnnotationItem] {
+        items.map { item -> ScreenAnnotationItem in
+            let nx:Int,ny:Int,nw:Int,nh:Int
+            if let zoom {
+                let mapped=zoom.mapRectToParent(localX:item.x,localY:item.y,localW:item.w ?? 96,localH:item.h ?? 44)
+                nx=mapped.x; ny=mapped.y; nw=mapped.w; nh=mapped.h
+            } else {
+                nx=item.x; ny=item.y; nw=item.w ?? 96; nh=item.h ?? 44
+            }
+            let rect=snap.cocoaRect(normX:nx,normY:ny,normW:nw,normH:nh)
+            return ScreenAnnotationItem(rect:rect,label:item.label ?? "",circle:item.shape?.lowercased()=="circle")
+        }
+    }
+
+    private func captureTransition(
+        before:FrameFingerprint?,
+        app:NSRunningApplication?,
+        fullScreen:Bool,
+        focusRect:CGRect?=nil,
+        minWait:Double,
+        maxWait:Double=1.4
+    ) async throws ->(transition:String,changed:Bool,latestFP:FrameFingerprint?) {
+        guard let before else {
+            if minWait > 0 {
+                try await Task.sleep(nanoseconds:UInt64(minWait*1_000_000_000))
+            }
+            return ("",true,nil)
+        }
+        let settled=try await FrameMonitor.waitUntilSettled(
+            initial:before,
+            minWait:minWait,
+            maxWait:maxWait,
+            pollInterval:0.24,
+            settleThreshold:0.008,
+            stableSamplesRequired:1,
+            focusRect:focusRect
+        ) { [weak self] in
+            let blocked=await MainActor.run { [weak self] in self?.privacyBlockReason(for:app) != nil }
+            if blocked {return nil}
+            let captured=try? await DesktopEngine.shared.capture(preferredApp:app,fullScreen:fullScreen)
+            return captured?.cgImage
+        }
+        guard settled.samples > 0 else {
+            return ("",true,nil)
+        }
+        let changed:Bool
+        let desc:String
+        if let after=settled.fingerprint {
+            changed=FrameMonitor.isMeaningfulChange(from:before,to:after,focusRect:focusRect)
+            desc=FrameMonitor.describeTransition(before:before,after:after,focusRect:focusRect)
+        } else {
+            changed=settled.changedFromInitial
+            desc=settled.transitionDescription
+        }
+        return (desc,changed,settled.fingerprint)
+    }
+
+    func undoLastAction() async throws ->String {
+        guard let record=ActionJournal.shared.popLastUndo() else {
+            return "暂无可撤销的操作。"
+        }
+        let targetApp:NSRunningApplication? = {
+            if !record.bundleID.isEmpty,
+               let match=NSRunningApplication.runningApplications(withBundleIdentifier:record.bundleID).first {
+                return match
+            }
+            if !record.appName.isEmpty,
+               let match=NSWorkspace.shared.runningApplications.first(where:{ $0.localizedName == record.appName }) {
+                return match
+            }
+            return NSWorkspace.shared.frontmostApplication
+        }()
+        if let targetApp,targetApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            await DesktopEngine.shared.ensureFocused(targetApp)
+        }
+        let combo=record.undoHint.suggestedHotkey ?? "cmd+z"
+        try await DesktopEngine.shared.performHotkey(combo)
+        let appPrefix=record.appName.isEmpty ? "" : "\(record.appName) · "
+        return "已撤销上一步（\(appPrefix)\(record.summary)）。"
+    }
+
+    private func requestNextTeachStep(
+        goal:String,
+        completedSteps:[String],
+        stepIndex:Int,
+        app:NSRunningApplication?
+    ) async throws ->TeachStepResult {
+        let selfPID=ProcessInfo.processInfo.processIdentifier
+        let targetApp:NSRunningApplication? = {
+            if let front=NSWorkspace.shared.frontmostApplication,front.processIdentifier != selfPID {return front}
+            return app
+        }()
+        if let reason=privacyBlockReason(for:targetApp) {
+            return .stop(reason:reason)
+        }
+        guard let he=session.activeHelium else {
+            return .stop(reason:"He 未连接，已结束教学指引。")
+        }
+        let captured=try await DesktopEngine.shared.capture(preferredApp:targetApp,fullScreen:false)
+        if let reason=PrivacyShield.shared.blockReason(app:captured.app,windowTitle:captured.windowTitle) {
+            return .stop(reason:reason)
+        }
+        let som=prepareModelImage(for:captured)
+        let ctx="前台应用：\(captured.appName)\(captured.windowTitle.isEmpty ? "" : "（\(captured.windowTitle)）")；当前处于交互式分步教学第 \(stepIndex) 步；已打开应用：\(captured.visibleApps.joined(separator:"、"))"
+        let prompt="【分步教学模式】教学目标：\(goal)。请根据最新截图判断：若目标已达成返回 action=teach 且 done=true；否则仅用 action=teach 圈出第 \(stepIndex) 步需要用户点击的位置并给出简短中文指引，绝不代点。"
+        let decision=try await session.decideDesktop(
+            he,
+            words:prompt,
+            image:som.data,
+            mimeType:som.mimeType,
+            points:captured.points,
+            controls:captured.controlSummary,
+            context:ctx,
+            progress:completedSteps
+        )
+        switch decision {
+        case .teach(let items,let instruction,let done):
+            if done {
+                return .completed(summary:instruction)
+            }
+            let overlays=buildOverlays(from:items,snap:captured,zoom:nil)
+            guard let first=overlays.first else {
+                return .completed(summary:instruction)
+            }
+            let tip=CGPoint(x:first.rect.midX,y:first.rect.midY)
+            let cgRect=DesktopEngine.cgRect(fromCocoa:first.rect)
+            return .highlight(items:overlays,instruction:instruction,anchorTip:tip,app:captured.app ?? targetApp,targetRectCG:cgRect)
+        case .annotate(let items,let reply):
+            let overlays=buildOverlays(from:items,snap:captured,zoom:nil)
+            guard let first=overlays.first else {
+                return .completed(summary:reply ?? "已完成教学指引。")
+            }
+            let tip=CGPoint(x:first.rect.midX,y:first.rect.midY)
+            let cgRect=DesktopEngine.cgRect(fromCocoa:first.rect)
+            return .highlight(items:overlays,instruction:reply ?? "请点击高亮位置",anchorTip:tip,app:captured.app ?? targetApp,targetRectCG:cgRect)
+        case .answer(let msg):
+            return .completed(summary:msg)
+        default:
+            return .stop(reason:"已完成当前教学指引。")
+        }
+    }
+
+    private func planDesktop(_ app:NSRunningApplication?,words:String,he:Helium,initial:Helium.Decision) async throws ->String {
+        var currentApp=app
+        var snapshot:DesktopSnapshot?
+        var activeZoom:ZoomRegion?=nil
+        var decision=initial
+        var progress=session.activeProgress
+        var stepSignatures=[String:Int]()
+        let maxSteps=12
+        var stepsTaken=0
+        var pointerRetractDelay=0.42
+        pointer.homeAnchor=orbAnchorOnScreen()
+
+        defer {
+            GlobalHotkeys.shared.setAutomating(false)
+            if !session.steeringPaused && !TeachCoach.shared.active {
+                pointer.setThinking(false)
+                pointer.rest(after:pointerRetractDelay)
+            }
+        }
+
+        while true {
+            try Task.checkCancellation()
+
+            if case .screen(let wantFull)=decision {
+                session.activeTaskOnScreen=true
+                activeZoom=nil
+                if stepsTaken > 0 || !progress.isEmpty {
+                    pointer.setThinking(true,label:"观察界面")
+                }
+                let front=NSWorkspace.shared.frontmostApplication
+                if let front,front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+                    currentApp=front
+                }
+                session.activeTaskApp=currentApp
+                if let blocked=privacyBlockReason(for:currentApp) {
+                    session.log("隐私保护已拦截截屏","lock.shield.fill")
+                    return blocked
+                }
+                let targetLabel=wantFull ? "整个桌面" : (currentApp?.localizedName ?? "当前窗口")
+                session.showTask("正在查看 "+targetLabel)
+                let captured=try await DesktopEngine.shared.capture(preferredApp:currentApp,fullScreen:wantFull)
+                try Task.checkCancellation()
+                if let blocked=PrivacyShield.shared.blockReason(app:captured.app,windowTitle:captured.windowTitle) {
+                    session.log("隐私保护已拦截敏感窗口","lock.shield.fill")
+                    return blocked
+                }
+                snapshot=captured
+                currentApp=captured.app ?? currentApp
+                let som=prepareModelImage(for:captured)
+                let ctx="前台应用：\(captured.appName)\(captured.windowTitle.isEmpty ? "" : "（\(captured.windowTitle)）")；模式：\(captured.isFullScreen ? "全屏" : "单窗口")；已打开应用：\(captured.visibleApps.joined(separator:"、"))"
+                session.log("已捕获\(captured.isFullScreen ? "全屏" : "窗口")画面（SoM \(captured.hits.count) 个控件）","camera.viewfinder")
+                decision=try await session.decideDesktop(
+                    he,
+                    words:words,
+                    image:som.data,
+                    mimeType:som.mimeType,
+                    points:captured.points,
+                    controls:captured.controlSummary,
+                    context:ctx,
+                    progress:progress
+                )
+            }
+
+            try Task.checkCancellation()
+
+            switch decision {
+            case .screen:
+                throw Problem("当前画面信息不足，请补充你要操作的目标。")
+            case .answer(let response):
+                return response
+            case .cursor(let visible):
+                return pointer.setEnabled(visible)
+            case .mode(let target):
+                switchInputMode(target)
+                return "未执行"
+            case .dismiss:
+                dismissToDock()
+                return "未执行"
+            case .ignore:
+                return "未执行"
+            case .search:
+                return try session.executeSearch(decision)
+            case .undo:
+                return try await undoLastAction()
+            case .remember(let key,let value):
+                MemoryStore.shared.remember(key:key,value:value)
+                return "已记住：\(key)（\(value)）。"
+            case .forget(let query):
+                let removed=MemoryStore.shared.forget(matching:query)
+                return removed>0 ? "已忘掉关于「\(query)」的 \(removed) 条记忆。" : "没有找到关于「\(query)」的偏好记忆。"
+            case .wait(let secs):
+                activeZoom=nil
+                session.showTask("等待界面更新…")
+                try await Task.sleep(nanoseconds:UInt64(secs*1_000_000_000))
+                decision = .screen(full:snapshot?.isFullScreen ?? false)
+            case .zoom(let zx,let zy,let span,let customLabel):
+                guard let snap=snapshot else {
+                    decision = .screen(full:false)
+                    continue
+                }
+                guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，请确认当前结果。"}
+                let (parentX,parentY) = activeZoom?.mapToParent(localX:zx,localY:zy) ?? (zx,zy)
+                let region=try VisualGrounding.cropRegion(image:snap.cgImage,normX:parentX,normY:parentY,span:span)
+                activeZoom=region
+                let zoomLabel=customLabel ?? "精确定位"
+                session.showTask("局部放大查看…")
+                session.log("已局部放大 \(String(format:"%.1fx",region.zoomFactor))（\(zoomLabel)）","plus.magnifyingglass")
+                let zoomCtx="【局部放大视图 \(String(format:"%.1fx",region.zoomFactor))】当前为原窗口局部区域的高清放大图，自带 0..1000 局部刻度。请直接用该放大图内的局部 (x,y) 坐标执行 click/hover/type/annotate，客户端会自动映射回原窗口。前台应用：\(snap.appName)"
+                stepsTaken+=1
+                decision=try await session.decideDesktop(
+                    he,
+                    words:words,
+                    image:region.imageData,
+                    mimeType:region.mimeType,
+                    points:[],
+                    controls:[],
+                    context:zoomCtx,
+                    progress:progress
+                )
+            case .annotate(let items,let reply):
+                guard let snap=snapshot else {
+                    decision = .screen(full:false)
+                    continue
+                }
+                let overlays=buildOverlays(from:items,snap:snap,zoom:activeZoom)
+                activeZoom=nil
+                ScreenAnnotator.shared.showAnnotations(overlays,duration:10.0)
+                if let first=overlays.first {
+                    let tip=CGPoint(x:first.rect.midX,y:first.rect.midY)
+                    try? await pointer.glide(from:CGPoint(x:frame.midX,y:frame.minY),to:tip,label:first.label.isEmpty ? "在这里" : first.label)
+                    pointerRetractDelay=9.5
+                }
+                return reply ?? "已在屏幕上为你标出位置。"
+            case .teach(let items,let instruction,let done):
+                if done {
+                    activeZoom=nil
+                    TeachCoach.shared.stop(reason:instruction)
+                    return instruction
+                }
+                guard let snap=snapshot else {
+                    decision = .screen(full:false)
+                    continue
+                }
+                let overlays=buildOverlays(from:items,snap:snap,zoom:activeZoom)
+                activeZoom=nil
+                guard let first=overlays.first else {
+                    return instruction
+                }
+                let tip=CGPoint(x:first.rect.midX,y:first.rect.midY)
+                let cgRect=DesktopEngine.cgRect(fromCocoa:first.rect)
+                TeachCoach.shared.start(
+                    goal:words,
+                    firstStep:.highlight(items:overlays,instruction:instruction,anchorTip:tip,app:currentApp ?? snap.app,targetRectCG:cgRect),
+                    stripFrame:frame
+                )
+                return "未执行"
+            case .open(let name,let followUp):
+                activeZoom=nil
+                guard let url=resolveAppURL(name) else {throw Problem("未找到应用 "+name)}
+                guard confirmAction(title:"打开 "+name+"？",detail:words,actionTitle:"打开") else {return "未执行"}
+                session.showTask("正在打开 "+name)
+                let config=NSWorkspace.OpenConfiguration()
+                config.activates=true
+                let openedApp=try await NSWorkspace.shared.openApplication(at:url,configuration:config)
+                currentApp=openedApp
+                ActionJournal.shared.record(
+                    appName:openedApp.localizedName ?? name,
+                    bundleID:openedApp.bundleIdentifier,
+                    actionType:"open",
+                    summary:"打开 "+name,
+                    undoHint:.none
+                )
+                let step="已打开应用 "+name
+                progress.append(step)
+                session.activeProgress=progress
+                session.log(step,"app.badge.checkmark")
+                if followUp && stepsTaken < maxSteps {
+                    stepsTaken+=1
+                    try await Task.sleep(nanoseconds:420_000_000)
+                    decision = .screen(full:false)
+                    continue
+                }
+                session.showTask("已打开 "+name,brief:true)
+                return "已打开 "+name+"。"
+            case .click(let ids,let coords,let right,let clickCount,let modifiers,let customLabel):
+                guard let snap=snapshot else {
+                    decision = .screen(full:false)
+                    continue
+                }
+                guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，请确认当前结果或继续告诉我下一步。"}
+                let zoomUsed=activeZoom
+                activeZoom=nil
+                let mappedCoords=coords.map { pair -> (Int,Int) in
+                    if let zoomUsed {return zoomUsed.mapToParent(localX:pair.0,localY:pair.1)}
+                    return pair
+                }
+                var targets=[(cg:CGPoint,label:String,hit:DesktopHit?,norm:(Int,Int)?)]()
+                for id in ids where snap.hits.indices.contains(id) {
+                    let h=snap.hits[id]
+                    let normPt:(Int,Int)? = snap.points.indices.contains(id) && snap.points[id].count >= 3 ? (snap.points[id][1],snap.points[id][2]) : nil
+                    targets.append((h.cgCenter,customLabel ?? h.label,h,normPt))
+                }
+                if targets.isEmpty {
+                    for (nx,ny) in mappedCoords {
+                        targets.append((snap.cgPoint(normX:nx,normY:ny),customLabel ?? "点击",nil,(nx,ny)))
+                    }
+                }
+                guard !targets.isEmpty else {throw Problem("未定位到可点击位置")}
+                let summary=targets.map(\.label).joined(separator:" → ")
+                let sig="click:\(ids):\(mappedCoords.map{"\($0.0),\($0.1)"}):\(right):\(clickCount):\(modifiers.joined(separator:","))"
+                stepSignatures[sig,default:0]+=1
+                guard stepSignatures[sig]! <= 2 else {return "目标「\(summary)」已多次点击未见变化，已停止避免重复操作。"}
+                let risk=SafetyGuard.riskReason(action:"click",detail:summary+" "+words)
+                guard confirmAction(title:"在\(snap.appName.isEmpty ? "当前界面" : snap.appName)中点击？",detail:summary,reason:risk) else {return "未执行"}
+                ScreenAnnotator.shared.clearAnnotations()
+                let beforeFP=FrameMonitor.fingerprint(of:snap.cgImage)
+                let focusRect:CGRect? = targets.first?.norm.map { n in
+                    CGRect(x:max(0,n.0-60),y:max(0,n.1-60),width:120,height:120)
+                }
+                for target in targets {
+                    session.showTask("正在点击 "+target.label)
+                    try await DesktopEngine.shared.performClick(
+                        at:target.cg,
+                        app:currentApp,
+                        hit:target.hit,
+                        windowID:snap.windowID,
+                        button:right ? .right : .left,
+                        clickCount:clickCount,
+                        modifiers:modifiers,
+                        label:target.label,
+                        stripFrame:frame
+                    )
+                }
+                var transition=try await captureTransition(
+                    before:beforeFP,
+                    app:currentApp,
+                    fullScreen:snap.isFullScreen,
+                    focusRect:focusRect,
+                    minWait:pointer.speed.settleDelay,
+                    maxWait:1.4
+                )
+                if DesktopEngine.isWebOrElectronApp(currentApp),!transition.changed,let lastTarget=targets.last {
+                    session.log("Web/Electron 无变化，已原子补点","bolt.circle")
+                    try await DesktopEngine.shared.performAtomicClickFallback(
+                        at:lastTarget.cg,
+                        app:currentApp,
+                        button:right ? .right : .left,
+                        clickCount:clickCount,
+                        modifiers:modifiers,
+                        label:lastTarget.label
+                    )
+                    transition=try await captureTransition(
+                        before:beforeFP,
+                        app:currentApp,
+                        fullScreen:snap.isFullScreen,
+                        focusRect:focusRect,
+                        minWait:0.24,
+                        maxWait:1.0
+                    )
+                }
+                let undoHint:UndoKind = {
+                    let lower=summary.lowercased()
+                    if lower.contains("新建标签") || lower.contains("new tab") {return .closeTab}
+                    if DesktopEngine.isWebOrElectronApp(currentApp) && targets.first?.hit?.role == "link" {return .backNavigation}
+                    return .hotkey("cmd+z")
+                }()
+                ActionJournal.shared.record(
+                    appName:snap.appName,
+                    bundleID:(currentApp ?? snap.app)?.bundleIdentifier,
+                    actionType:"click",
+                    summary:"点击 "+summary,
+                    undoHint:undoHint
+                )
+                let suffix=transition.transition.isEmpty ? "" : "（\(transition.transition)）"
+                let step="已点击 \(summary)\(suffix)"
+                progress.append(step)
+                session.activeProgress=progress
+                session.log(step,"cursorarrow.click")
+                stepsTaken+=1
+                decision = .screen(full:snap.isFullScreen)
+            case .hover(let id,let x,let y,let customLabel):
+                guard let snap=snapshot else {
+                    decision = .screen(full:false)
+                    continue
+                }
+                guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
+                let zoomUsed=activeZoom
+                activeZoom=nil
+                let targetHit:DesktopHit? = id.flatMap { snap.hits.indices.contains($0) ? snap.hits[$0] : nil }
+                let resolvedNorm:(Int,Int)? = {
+                    if let x,let y {return zoomUsed?.mapToParent(localX:x,localY:y) ?? (x,y)}
+                    if let id,snap.points.indices.contains(id),snap.points[id].count >= 3 {return (snap.points[id][1],snap.points[id][2])}
+                    return nil
+                }()
+                let targetCG:CGPoint? = {
+                    if let targetHit {return targetHit.cgCenter}
+                    if let n=resolvedNorm {return snap.cgPoint(normX:n.0,normY:n.1)}
+                    return nil
+                }()
+                guard let targetCG else {throw Problem("未定位到悬停目标")}
+                let desc=customLabel ?? targetHit?.label ?? "悬停"
+                let beforeFP=FrameMonitor.fingerprint(of:snap.cgImage)
+                let focusRect:CGRect? = resolvedNorm.map { n in CGRect(x:max(0,n.0-70),y:max(0,n.1-70),width:140,height:140) }
+                ScreenAnnotator.shared.clearAnnotations()
+                session.showTask("正在悬停 "+desc)
+                try await DesktopEngine.shared.performHover(
+                    at:targetCG,
+                    app:currentApp,
+                    windowID:snap.windowID,
+                    label:desc,
+                    stripFrame:frame
+                )
+                let transition=try await captureTransition(
+                    before:beforeFP,
+                    app:currentApp,
+                    fullScreen:snap.isFullScreen,
+                    focusRect:focusRect,
+                    minWait:0.28,
+                    maxWait:1.0
+                )
+                ActionJournal.shared.record(
+                    appName:snap.appName,
+                    bundleID:(currentApp ?? snap.app)?.bundleIdentifier,
+                    actionType:"hover",
+                    summary:"悬停 "+desc,
+                    undoHint:.none
+                )
+                let suffix=transition.transition.isEmpty ? "" : "（\(transition.transition)）"
+                let step="已悬停 \(desc)\(suffix)"
+                progress.append(step)
+                session.activeProgress=progress
+                session.log(step,"cursorarrow.motionlines")
+                stepsTaken+=1
+                decision = .screen(full:snap.isFullScreen)
+            case .type(let text,let id,let x,let y,let clear,let submit,let customLabel):
+                guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
+                let zoomUsed=activeZoom
+                activeZoom=nil
+                let targetHit:DesktopHit? = (id != nil && snapshot?.hits.indices.contains(id!) == true) ? snapshot?.hits[id!] : nil
+                let targetCG:CGPoint? = {
+                    if let targetHit {return targetHit.cgCenter}
+                    if let snap=snapshot,let x,let y {
+                        let mapped=zoomUsed?.mapToParent(localX:x,localY:y) ?? (x,y)
+                        return snap.cgPoint(normX:mapped.0,normY:mapped.1)
+                    }
+                    return nil
+                }()
+                let desc=customLabel ?? "输入「\(String(text.prefix(18)))」"
+                let risk=SafetyGuard.riskReason(action:"type",detail:text+" "+desc)
+                guard confirmAction(title:"输入文字？",detail:text,actionTitle:"输入",reason:risk) else {return "未执行"}
+                ScreenAnnotator.shared.clearAnnotations()
+                let beforeFP=snapshot.flatMap { FrameMonitor.fingerprint(of:$0.cgImage) }
+                session.showTask("正在输入…")
+                try await DesktopEngine.shared.performType(
+                    text:text,
+                    at:targetCG,
+                    app:currentApp,
+                    hit:targetHit,
+                    windowID:snapshot?.windowID,
+                    clearFirst:clear,
+                    submit:submit,
+                    stripFrame:frame
+                )
+                let transition=try await captureTransition(
+                    before:beforeFP,
+                    app:currentApp,
+                    fullScreen:snapshot?.isFullScreen ?? false,
+                    minWait:0.28,
+                    maxWait:1.2
+                )
+                ActionJournal.shared.record(
+                    appName:snapshot?.appName ?? (currentApp?.localizedName ?? ""),
+                    bundleID:(currentApp ?? snapshot?.app)?.bundleIdentifier,
+                    actionType:"type",
+                    summary:"输入「\(String(text.prefix(18)))」",
+                    undoHint:.hotkey("cmd+z")
+                )
+                let suffix=transition.transition.isEmpty ? "" : "（\(transition.transition)）"
+                let step="已输入「\(String(text.prefix(24)))」\(submit ? "并回车" : "")\(suffix)"
+                progress.append(step)
+                session.activeProgress=progress
+                session.log(step,"keyboard")
+                stepsTaken+=1
+                decision = .screen(full:snapshot?.isFullScreen ?? false)
+            case .hotkey(let keys,let customLabel):
+                activeZoom=nil
+                guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
+                let desc=customLabel ?? keys
+                let risk=SafetyGuard.riskReason(action:"hotkey",detail:keys)
+                guard confirmAction(title:"按下快捷键 \(keys)？",detail:desc,reason:risk) else {return "未执行"}
+                ScreenAnnotator.shared.clearAnnotations()
+                let beforeFP=snapshot.flatMap { FrameMonitor.fingerprint(of:$0.cgImage) }
+                session.showTask("快捷键 "+desc)
+                await DesktopEngine.shared.ensureFocused(currentApp)
+                try await DesktopEngine.shared.performHotkey(keys)
+                let transition=try await captureTransition(
+                    before:beforeFP,
+                    app:currentApp,
+                    fullScreen:snapshot?.isFullScreen ?? false,
+                    minWait:0.24,
+                    maxWait:1.2
+                )
+                let normKey=keys.lowercased().replacingOccurrences(of:" ",with:"")
+                let undoHint:UndoKind = {
+                    if normKey == "cmd+t" || normKey == "command+t" {return .closeTab}
+                    if normKey == "cmd+z" || normKey == "command+z" {return .none}
+                    return .hotkey("cmd+z")
+                }()
+                ActionJournal.shared.record(
+                    appName:snapshot?.appName ?? (currentApp?.localizedName ?? ""),
+                    bundleID:(currentApp ?? snapshot?.app)?.bundleIdentifier,
+                    actionType:"hotkey",
+                    summary:"快捷键 \(keys)",
+                    undoHint:undoHint
+                )
+                let suffix=transition.transition.isEmpty ? "" : "（\(transition.transition)）"
+                let step="已按快捷键 \(keys)（\(desc)）\(suffix)"
+                progress.append(step)
+                session.activeProgress=progress
+                session.log(step,"command")
+                stepsTaken+=1
+                decision = .screen(full:snapshot?.isFullScreen ?? false)
+            case .menubar(let path):
+                activeZoom=nil
+                guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
+                let joined=path.joined(separator:" → ")
+                let risk=SafetyGuard.riskReason(action:"menubar",detail:joined)
+                guard confirmAction(title:"执行菜单命令？",detail:joined,reason:risk) else {return "未执行"}
+                ScreenAnnotator.shared.clearAnnotations()
+                let beforeFP=snapshot.flatMap { FrameMonitor.fingerprint(of:$0.cgImage) }
+                session.showTask("菜单 · "+(path.last ?? joined))
+                let executed=try await DesktopEngine.shared.performMenuBar(app:currentApp,path:path)
+                let transition=try await captureTransition(
+                    before:beforeFP,
+                    app:currentApp,
+                    fullScreen:snapshot?.isFullScreen ?? false,
+                    minWait:0.26,
+                    maxWait:1.3
+                )
+                let lower=executed.lowercased()
+                let undoHint:UndoKind = (lower.contains("新建标签") || lower.contains("new tab")) ? .closeTab : .hotkey("cmd+z")
+                ActionJournal.shared.record(
+                    appName:snapshot?.appName ?? (currentApp?.localizedName ?? ""),
+                    bundleID:(currentApp ?? snapshot?.app)?.bundleIdentifier,
+                    actionType:"menubar",
+                    summary:"菜单 "+executed,
+                    undoHint:undoHint
+                )
+                let suffix=transition.transition.isEmpty ? "" : "（\(transition.transition)）"
+                let step="已执行菜单 \(executed)\(suffix)"
+                progress.append(step)
+                session.activeProgress=progress
+                session.log(step,"menubar.rectangle")
+                stepsTaken+=1
+                decision = .screen(full:snapshot?.isFullScreen ?? false)
+            case .scroll(let direction,let amount,let x,let y):
+                guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
+                guard let snap=snapshot else {
+                    decision = .screen(full:false)
+                    continue
+                }
+                let zoomUsed=activeZoom
+                activeZoom=nil
+                let pt:CGPoint = {
+                    if let x,let y {
+                        let mapped=zoomUsed?.mapToParent(localX:x,localY:y) ?? (x,y)
+                        return snap.cgPoint(normX:mapped.0,normY:mapped.1)
+                    }
+                    if let zoomUsed {
+                        let mapped=zoomUsed.mapToParent(localX:500,localY:500)
+                        return snap.cgPoint(normX:mapped.0,normY:mapped.1)
+                    }
+                    return CGPoint(x:snap.cgRect.midX,y:snap.cgRect.midY)
+                }()
+                ScreenAnnotator.shared.clearAnnotations()
+                let beforeFP=FrameMonitor.fingerprint(of:snap.cgImage)
+                session.showTask("正在滚动页面")
+                try await DesktopEngine.shared.performScroll(at:pt,app:currentApp,windowID:snap.windowID,direction:direction,amount:amount,stripFrame:frame)
+                let transition=try await captureTransition(
+                    before:beforeFP,
+                    app:currentApp,
+                    fullScreen:snap.isFullScreen,
+                    minWait:0.22,
+                    maxWait:1.0
+                )
+                ActionJournal.shared.record(
+                    appName:snap.appName,
+                    bundleID:(currentApp ?? snap.app)?.bundleIdentifier,
+                    actionType:"scroll",
+                    summary:"向\(direction)滚动",
+                    undoHint:.none
+                )
+                let suffix=transition.transition.isEmpty ? "" : "（\(transition.transition)）"
+                let step="已向\(direction)滚动\(suffix)"
+                progress.append(step)
+                session.activeProgress=progress
+                session.log(step,"arrow.up.arrow.down")
+                stepsTaken+=1
+                decision = .screen(full:snap.isFullScreen)
+            case .drag(let fx,let fy,let tx,let ty,let customLabel):
+                guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
+                guard let snap=snapshot else {
+                    decision = .screen(full:false)
+                    continue
+                }
+                let zoomUsed=activeZoom
+                activeZoom=nil
+                let startNorm=zoomUsed?.mapToParent(localX:fx,localY:fy) ?? (fx,fy)
+                let endNorm=zoomUsed?.mapToParent(localX:tx,localY:ty) ?? (tx,ty)
+                let desc=customLabel ?? "拖拽"
+                guard confirmAction(title:"执行拖拽？",detail:desc) else {return "未执行"}
+                ScreenAnnotator.shared.clearAnnotations()
+                let beforeFP=FrameMonitor.fingerprint(of:snap.cgImage)
+                session.showTask("正在"+desc)
+                try await DesktopEngine.shared.performDrag(
+                    from:snap.cgPoint(normX:startNorm.0,normY:startNorm.1),
+                    to:snap.cgPoint(normX:endNorm.0,normY:endNorm.1),
+                    app:currentApp,
+                    windowID:snap.windowID,
+                    label:desc,
+                    stripFrame:frame
+                )
+                let transition=try await captureTransition(
+                    before:beforeFP,
+                    app:currentApp,
+                    fullScreen:snap.isFullScreen,
+                    minWait:0.24,
+                    maxWait:1.2
+                )
+                ActionJournal.shared.record(
+                    appName:snap.appName,
+                    bundleID:(currentApp ?? snap.app)?.bundleIdentifier,
+                    actionType:"drag",
+                    summary:desc,
+                    undoHint:.hotkey("cmd+z")
+                )
+                let suffix=transition.transition.isEmpty ? "" : "（\(transition.transition)）"
+                let step="已完成\(desc)\(suffix)"
+                progress.append(step)
+                session.activeProgress=progress
+                session.log(step,"hand.draw")
+                stepsTaken+=1
+                decision = .screen(full:snap.isFullScreen)
+            }
+        }
+    }
+
+    func switchStyle(){
+        voiceOnly.toggle()
+        UserDefaults.standard.set(voiceOnly,forKey:Self.styleKey)
+        installStyle()
+    }
+
+    private func installStyle(){
+        snap?.cancel()
+        let swap:()->Void = {[weak self] in self?.switchStyle()}
+        let openBar:()->Void = {[weak self] in self?.toggleCommandBar()}
+        let dismiss:()->Void = {[weak self] in self?.dismissToDock()}
+        let toMode:(Helium.InputMode)->Void = {[weak self] mode in self?.switchInputMode(mode)}
+        let size=voiceOnly ? VoiceOnlyView.size(for:session.taskLabel):NSSize(width:280,height:40)
+        let display=screen ?? NSScreen.main
+        let origin=display.map{topOrigin(position,on:$0,size:size)} ?? frame.origin
+        contentView=nil
+        setFrame(NSRect(origin:origin,size:size),display:false)
+        if voiceOnly {
+            let face=NSHostingView(rootView:VoiceOnlyView(s:session,showPanel:showPanel,switchStyle:swap,toggleCommandBar:openBar,dismissToDock:dismiss,switchMode:toMode,press:press))
+            face.sizingOptions=[]
+            contentView=face
+        } else {
+            let face=NSHostingView(rootView:StripView(s:session,showPanel:showPanel,switchStyle:swap,toggleCommandBar:openBar,dismissToDock:dismiss,switchMode:toMode,press:press))
+            face.sizingOptions=[]
+            contentView=face
+        }
+        invalidateShadow()
+        savePosition()
+        pointer.homeAnchor=orbAnchorOnScreen()
+    }
+
+    private static let slotKey="GroudigTopAlignment"
+    enum Slot:String {case left,center,right}
+    private var snap:Task<Void,Never>?
+    private var position:Slot = .center
+
+    private func topOrigin(_ slot:Slot,on display:NSScreen,size:NSSize)->NSPoint {
+        let area=display.visibleFrame
+        let top=min(area.maxY,display.frame.maxY-display.safeAreaInsets.top)
+        let x:CGFloat
+        switch slot {
+        case .left:x=area.minX+6
+        case .center:x=round(area.midX-size.width/2)
+        case .right:x=area.maxX-size.width-6
+        }
+        return NSPoint(x:x,y:top-size.height-3)
+    }
+    private func nearest(_ x:CGFloat,on display:NSScreen)->Slot {
+        let area=display.visibleFrame
+        let third=area.width/3
+        if x<area.minX+third {return .left}
+        if x>area.maxX-third {return .right}
+        return .center
+    }
+    private func savePosition(){
+        saveFrame(usingName:Self.locationKey)
+        UserDefaults.standard.set(position.rawValue,forKey:Self.slotKey)
+        pointer.homeAnchor=orbAnchorOnScreen()
+    }
+    func place(_ slot:Slot,on display:NSScreen?=nil){
+        guard let display=display ?? screen ?? NSScreen.main else {return}
+        snap?.cancel()
+        position=slot
+        let end=topOrigin(slot,on:display,size:frame.size)
+        let start=frame.minX
+        guard isVisible,screen==display,abs(start-end.x)>1,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            setFrameOrigin(end);savePosition();return
+        }
+        snap=Task { @MainActor [weak self] in
+            let duration=min(0.40,0.22+abs(end.x-start)/3600)
+            let began=now()
+            while !Task.isCancelled,let self {
+                let t=min(1,(now()-began)/duration)
+                self.setFrameOrigin(NSPoint(x:round(end.x+(start-end.x)*pow(1-t,3)),y:end.y))
+                if t>=1 {self.savePosition();return}
+                try? await Task.sleep(nanoseconds:12_000_000)
+            }
+        }
+    }
+    fileprivate func slide(to point:NSPoint,offset:CGFloat,released:Bool) {
+        snap?.cancel()
+        guard let display=NSScreen.screens.first(where:{$0.frame.contains(point)}) ?? screen else {return}
+        let area=display.visibleFrame
+        let x=min(max(point.x-offset,area.minX+6),area.maxX-frame.width-6)
+        if released {place(nearest(x+frame.width/2,on:display),on:display)}
+        else {setFrameOrigin(NSPoint(x:x,y:topOrigin(.center,on:display,size:frame.size).y))}
+    }
+    @objc func centerAtTop() {place(.center)}
+    func keepOnScreen() {place(position);pointer.keepOnScreen()}
+}
+
+// The orb and caption are drag handles. Controls keep their own hit areas.
+private struct DragArea:NSViewRepresentable {
+    var click:()->Void
+    final class Handle:NSView {
+        var click:(()->Void)?
+        private var anchor:NSPoint?
+        private var moved=false
+        override func acceptsFirstMouse(for event:NSEvent?)->Bool {true}
+        override var mouseDownCanMoveWindow:Bool {false}
+        override func resetCursorRects(){addCursorRect(bounds,cursor:.openHand)}
+        override func mouseDown(with event:NSEvent){
+            anchor=event.locationInWindow
+            moved=false
+        }
+        override func mouseDragged(with event:NSEvent){
+            guard let strip=window as? VoiceStrip,let anchor else {return}
+            let delta=event.locationInWindow
+            guard moved || hypot(delta.x-anchor.x,delta.y-anchor.y)>=2 else {return}
+            moved=true
+            strip.slide(to:strip.convertPoint(toScreen:delta),offset:anchor.x,released:false)
+        }
+        override func mouseUp(with event:NSEvent){
+            guard let start=anchor else {return}
+            anchor=nil
+            if !moved {click?();return}
+            guard let strip=window as? VoiceStrip else {return}
+            strip.slide(to:strip.convertPoint(toScreen:event.locationInWindow),offset:start.x,released:true)
+        }
+    }
+    func makeNSView(context:Context)->Handle {Handle()}
+    func updateNSView(_ view:Handle,context:Context){view.click=click}
+}
+
+private struct StripView:View {
+    @ObservedObject var s:Session
+    @ObservedObject private var journal=ActionJournal.shared
+    @ObservedObject private var coach=TeachCoach.shared
+    let showPanel:()->Void
+    let switchStyle:()->Void
+    let toggleCommandBar:()->Void
+    let dismissToDock:()->Void
+    let switchMode:(Helium.InputMode)->Void
+    @ObservedObject var press=StripPress()
+    var label:String {
+        if s.visionApp != nil {return "请说指令"}
+        if !s.visionMessage.isEmpty {return s.visionMessage}
+        if s.requesting {return "等待麦克风授权"}
+        if s.denied {return "检查麦克风权限"}
+        if s.model==nil {return "正在准备…"}
+        if !s.micOn {return "Control computer"}
+        if !s.feedback.isEmpty {return s.status}
+        if !s.proposal.isEmpty {return "点此查看 He 建议"}
+        if s.thinking {return "正在聆听 · He 处理中"}
+        if !s.taskLabel.isEmpty {return s.taskLabel}
+        return "正在聆听"
+    }
+    var body:some View {
+        HStack(spacing:0){
+            Text(label)
+                .font(.system(size:13,weight:.semibold))
+                .lineLimit(1).truncationMode(.tail)
+                .padding(.leading,14)
+                .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.leading)
+                .overlay(DragArea{
+                    if s.denied || !s.feedback.isEmpty || !s.visionMessage.isEmpty || !s.proposal.isEmpty {showPanel()}
+                    else {NSApp.activate(ignoringOtherApps:true)}
+                })
+                .help("横向拖到顶部左侧、中央或右侧，单击后可从 Groudig 菜单打开设置")
+            Button(action:toggleCommandBar) {
+                Image(systemName:"keyboard")
+                    .font(.system(size:13,weight:.regular))
+                    .frame(width:28,height:36)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+             .help("文字指令栏（⌘⇧K）")
+             .accessibilityLabel("文字指令栏")
+            Button {
+                if s.denied {showPanel()} else {s.toggleMic()}
+            } label:{
+                HStack(spacing:5){
+                    if s.micOn {
+                        Circle().fill(Color(red:1,green:0.43,blue:0.36)).frame(width:6,height:6)
+                    }
+                    Image(systemName:s.busy ? "stop.fill":"mic")
+                        .font(.system(size:s.busy ? 12:15,weight:.regular))
+                        .frame(width:16)
+                }.padding(.trailing,11).frame(width:42,height:36,alignment:.trailing)
+                 .contentShape(Rectangle())
+            }.buttonStyle(.plain).disabled(s.model==nil)
+             .help(s.busy ? "停止聆听并取消任务（双击 Esc 急停）":"开始连续聆听（⌃Space）")
+             .accessibilityLabel(s.busy ? "停止聆听":"开始聆听")
+        }
+        .frame(width:270,height:36)
+        .foregroundStyle(Color.white.opacity(0.75))
+        .background(LinearGradient(colors:[Color(white:0.185).opacity(0.84),Color(white:0.155).opacity(0.84),Color(white:0.22).opacity(0.84)],startPoint:.top,endPoint:.bottom),in:Capsule())
+        .overlay(Capsule().strokeBorder(.white.opacity(0.19),lineWidth:0.8).allowsHitTesting(false))
+        .background(StripGlass().allowsHitTesting(false))
+        .clipShape(Capsule())
+        .pressedShape(press.part == .bar,stretch:1.032,compression:0.955)
+        .frame(width:280,height:40)
+        .preferredColorScheme(.dark)
+        .contextMenu {
+            Button("转成文字模式（⌘⇧K）"){switchMode(.text)}
+            Button("切回语音模式（⌃Space）"){switchMode(.voice)}
+            Toggle("丝滑自动执行",isOn:$s.autoExecute)
+            Toggle("语音播报回复",isOn:$s.speakReplies)
+            Toggle("隐私防截屏保护",isOn:$s.privacyShieldEnabled)
+            Menu("光标速度（\(s.pointerSpeed.rawValue)）") {
+                ForEach(PointerSpeed.allCases,id:\.self){spd in
+                    Button(spd.rawValue){s.pointerSpeed=spd}
+                }
+            }
+            Divider()
+            Button("撤销上一步"){s.triggerUndoLast()}.disabled(!journal.canUndoLast)
+            if coach.active {
+                Button("退出教学指引"){TeachCoach.shared.stop()}
+            }
+            VisionMenu(s:s)
+            Button("切换到纯语音",action:switchStyle)
+            Button(s.busy ? "暂停聆听":"恢复聆听"){s.toggleMic()}.disabled(s.model==nil)
+            Button("急停当前任务（双击 Esc）"){s.emergencyStop()}
+            Button("收起到 Dock",action:dismissToDock)
+            Button("退出 Groudig"){NSApp.terminate(nil)}
+        }
+    }
+}
+
+struct VoiceOnlyView:View {
+    private final class Hover:ObservableObject { @Published var inside=false }
+    @StateObject private var hover=Hover()
+    static let size=NSSize(width:96,height:80)
+    static func size(for task:String)->NSSize {
+        guard !task.isEmpty else {return size}
+        let font=NSFont.systemFont(ofSize:11,weight:.semibold)
+        let width=(task as NSString).size(withAttributes:[.font:font]).width
+        return NSSize(width:min(260,max(size.width,ceil(width)+34)),height:size.height)
+    }
+    @ObservedObject var s:Session
+    @ObservedObject private var journal=ActionJournal.shared
+    @ObservedObject private var coach=TeachCoach.shared
+    let showPanel:()->Void
+    let switchStyle:()->Void
+    let toggleCommandBar:()->Void
+    let dismissToDock:()->Void
+    let switchMode:(Helium.InputMode)->Void
+    @ObservedObject var press=StripPress()
+    private var label:String {
+        if s.denied {return "检查权限"}
+        if !s.taskLabel.isEmpty {return s.taskLabel}
+        if s.visionApp != nil {return "请说指令"}
+        if !s.visionMessage.isEmpty {return s.visionMessage}
+        if s.requesting {return "授权中…"}
+        if !s.proposal.isEmpty {return "查看建议"}
+        if s.micOn && !s.feedback.isEmpty {return s.feedback}
+        if s.micOn && s.thinking {return "He 处理中"}
+        if s.micOn {return "Listening"}
+        return s.model == nil ? "准备中…" : "已暂停"
+    }
+    private func focus(){
+        if s.denied || !s.feedback.isEmpty || !s.visionMessage.isEmpty || !s.proposal.isEmpty {showPanel()}
+        else {NSApp.activate(ignoringOtherApps:true)}
+    }
+    var body:some View {
+        let bounds=Self.size(for:s.taskLabel)
+        ZStack(alignment:.top) {
+            Text(label)
+                .font(.system(size:11,weight:.semibold))
+                .foregroundStyle(Color(white:0.88))
+                .lineLimit(1).minimumScaleFactor(0.85)
+                .truncationMode(.middle)
+                .frame(width:bounds.width-28,height:28)
+                .padding(.horizontal,10)
+                .overlay(DragArea(click:focus))
+                .help(label)
+            .background(LinearGradient(colors:[Color(white:0.21),Color(white:0.145),Color(white:0.19)],startPoint:.top,endPoint:.bottom),in:Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(0.18),lineWidth:0.75).allowsHitTesting(false))
+            .pressedShape(press.part == .bar,stretch:1+min(0.055,6/bounds.width),compression:0.95)
+            .offset(y:50)
+
+            VoiceOrb(size:48,active:s.micOn,power:s.voiceLevel)
+                .pressedShape(press.part == .orb,stretch:1.085,compression:0.96)
+                .overlay(DragArea(click:focus).frame(width:44,height:44))
+                .help("横向拖到顶部左侧、中央或右侧，单击后可从 Groudig 菜单打开设置")
+                .offset(y:7)
+
+            Button(action:switchStyle) {
+                RoundedRectangle(cornerRadius:2.4)
+                    .strokeBorder(.white,lineWidth:1.1)
+                    .frame(width:12,height:11)
+                    .overlay(Capsule().fill(.white).frame(width:1.1,height:6).offset(x:3))
+                    .background(.black.opacity(0.28),in:RoundedRectangle(cornerRadius:2.4))
+                    .shadow(color:.black.opacity(0.5),radius:1)
+                    .frame(width:21,height:22)
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .offset(x:30,y:15)
+                .opacity(hover.inside ? 1:0)
+                .allowsHitTesting(hover.inside)
+                .animation(.easeOut(duration:0.14),value:hover.inside)
+                .help("切换到胶囊浮窗（⌘D）").accessibilityLabel("切换到胶囊浮窗")
+        }
+        .frame(width:bounds.width,height:bounds.height,alignment:.top)
+        .contentShape(Rectangle())
+        .onHover {hover.inside=$0}
+        .preferredColorScheme(.dark)
+        .contextMenu {
+            Button("转成文字模式（⌘⇧K）"){switchMode(.text)}
+            Button("切回语音模式（⌃Space）"){switchMode(.voice)}
+            Toggle("丝滑自动执行",isOn:$s.autoExecute)
+            Toggle("语音播报回复",isOn:$s.speakReplies)
+            Toggle("隐私防截屏保护",isOn:$s.privacyShieldEnabled)
+            Menu("光标速度（\(s.pointerSpeed.rawValue)）") {
+                ForEach(PointerSpeed.allCases,id:\.self){spd in
+                    Button(spd.rawValue){s.pointerSpeed=spd}
+                }
+            }
+            Divider()
+            Button("撤销上一步"){s.triggerUndoLast()}.disabled(!journal.canUndoLast)
+            if coach.active {
+                Button("退出教学指引"){TeachCoach.shared.stop()}
+            }
+            VisionMenu(s:s)
+            Button("切换到胶囊浮窗",action:switchStyle)
+            Button(s.busy ? "暂停聆听":"恢复聆听"){s.toggleMic()}.disabled(s.model==nil)
+            Button("急停当前任务（双击 Esc）"){s.emergencyStop()}
+            Button("收起到 Dock",action:dismissToDock)
+            Button("退出 Groudig"){NSApp.terminate(nil)}
+        }
+    }
+}
+
+private struct VisionMenu:View {
+    @ObservedObject var s:Session
+    var body:some View {
+        Menu("发送主窗口截图给 He · 单次语音") {
+            ForEach(NSWorkspace.shared.runningApplications.filter {
+                $0.activationPolicy == .regular && $0.processIdentifier != ProcessInfo.processInfo.processIdentifier
+            },id:\.processIdentifier){app in
+                Button(app.localizedName ?? "应用"){s.armVision(app)}
+            }
+        }.disabled(!s.canArmVision)
+    }
+}
+
+@MainActor
+final class CommandBarPanel:NSPanel {
+    private let state=CommandBarState()
+    private let onSubmit:(String)->Void
+    private let onCancel:()->Void
+    private let onVoiceMode:()->Void
+
+    override var canBecomeKey:Bool {true}
+    override var canBecomeMain:Bool {false}
+
+    init(onSubmit:@escaping(String)->Void,onCancel:@escaping()->Void,onVoiceMode:@escaping()->Void){
+        self.onSubmit=onSubmit
+        self.onCancel=onCancel
+        self.onVoiceMode=onVoiceMode
+        super.init(contentRect:NSRect(x:0,y:0,width:454,height:48),
+                   styleMask:[.borderless,.nonactivatingPanel],backing:.buffered,defer:false)
+        level = .statusBar
+        collectionBehavior = [.canJoinAllSpaces,.fullScreenAuxiliary,.ignoresCycle]
+        isFloatingPanel=true
+        hidesOnDeactivate=false
+        isReleasedWhenClosed=false
+        isOpaque=false
+        backgroundColor = .clear
+        hasShadow=true
+        let host=NSHostingView(rootView:CommandBarView(state:state,onSubmit:{ [weak self] text in
+            self?.state.text=""
+            self?.onSubmit(text)
+        },onCancel:{ [weak self] in
+            self?.onCancel()
+        },onVoiceMode:{ [weak self] in
+            self?.state.text=""
+            self?.onVoiceMode()
+        }))
+        host.sizingOptions=[]
+        contentView=host
+    }
+
+    func show(below stripFrame:NSRect,steering:Bool=false){
+        let area=(NSScreen.screens.first(where:{$0.frame.intersects(stripFrame)}) ?? NSScreen.main)?.visibleFrame
+            ?? NSRect(x:0,y:0,width:1440,height:900)
+        let x=min(max(round(stripFrame.midX-frame.width/2),area.minX+12),area.maxX-frame.width-12)
+        let y=max(area.minY+12,stripFrame.minY-frame.height-10)
+        setFrameOrigin(NSPoint(x:x,y:y))
+        state.steering=steering
+        state.focusToken+=1
+        NSApp.activate(ignoringOtherApps:true)
+        makeKeyAndOrderFront(nil)
+    }
+
+    override func cancelOperation(_ sender:Any?){
+        onCancel()
+    }
+}
+
+@MainActor
+private final class CommandBarState:ObservableObject {
+    @Published var text=""
+    @Published var focusToken=0
+    @Published var steering=false
+}
+
+private struct CommandBarView:View {
+    @ObservedObject var state:CommandBarState
+    let onSubmit:(String)->Void
+    let onCancel:()->Void
+    let onVoiceMode:()->Void
+    @FocusState private var focused:Bool
+
+    var body:some View {
+        HStack(spacing:10){
+            Image(systemName:state.steering ? "arrow.triangle.branch" : "sparkles")
+                .font(.system(size:14,weight:.semibold))
+                .foregroundStyle(state.steering ? Color.orange : Color.cyan)
+            TextField(state.steering ? "任务已暂停 · 输入插话或纠偏（回车立即转向 / Esc 继续）" : "文字模式 · 输入指令，或输入“切回语音模式”",text:$state.text)
+                .textFieldStyle(.plain)
+                .font(.system(size:13.5,weight:.medium))
+                .foregroundStyle(.white)
+                .focused($focused)
+                .onSubmit {
+                    let value=state.text.trimmingCharacters(in:.whitespacesAndNewlines)
+                    guard !value.isEmpty else {onCancel();return}
+                    onSubmit(value)
+                }
+            Button(action:onVoiceMode) {
+                Image(systemName:"mic.circle.fill")
+                    .font(.system(size:18))
+                    .foregroundStyle(Color.white.opacity(0.68))
+            }.buttonStyle(.plain).help("切回语音模式（⌃Space）")
+            Button {
+                let value=state.text.trimmingCharacters(in:.whitespacesAndNewlines)
+                guard !value.isEmpty else {onCancel();return}
+                onSubmit(value)
+            } label:{
+                Image(systemName:"arrow.up.circle.fill")
+                    .font(.system(size:18))
+                    .foregroundStyle(state.text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty ? Color.white.opacity(0.35) : Color.cyan)
+            }.buttonStyle(.plain)
+        }
+        .padding(.horizontal,15)
+        .frame(width:454,height:48)
+        .background(Color(white:0.13).opacity(0.92),in:Capsule())
+        .overlay(Capsule().strokeBorder(Color.cyan.opacity(0.42),lineWidth:1.0))
+        .preferredColorScheme(.dark)
+        .onAppear {focused=true}
+        .onChange(of:state.focusToken) {focused=true}
+    }
+}

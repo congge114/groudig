@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Groudig</string>
+<key>CFBundleDisplayName</key><string>Groudig</string>
+<key>CFBundleIdentifier</key><string>local.groudig.voice</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleExecutable</key><string>Groudig</string>
+<key>CFBundleIconFile</key><string>Groudig.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSMicrophoneUsageDescription</key><string>启动后自动连续聆听，右键浮窗可暂停或恢复。音频在本机识别，联网时流式转写（包括附近谈话）会发给 He 判断。</string>
+</dict></plist>

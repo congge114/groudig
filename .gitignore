@@ -1,0 +1,11 @@
+# macOS & build artifacts
+.DS_Store
+.build/
+Groudig.app/
+
+# Local test captures, screen recordings, and runtime logs
+Test/*.mp4
+Test/*.gif
+Test/*.png
+Test/*.jpg
+Test/*.log
