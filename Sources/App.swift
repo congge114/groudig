@@ -67,6 +67,9 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         let autoExec=submenu.addItem(withTitle:"丝滑自动执行（高风险仍确认）",action:#selector(toggleAutoExecute(_:)),keyEquivalent:"")
         autoExec.target=self
         autoExec.state=session.autoExecute ? .on:.off
+        let preview=submenu.addItem(withTitle:"说话时提前向 He 发送前台窗口",action:#selector(togglePreview(_:)),keyEquivalent:"")
+        preview.target=self
+        preview.state=session.earlyVision ? .on:.off
         let speak=submenu.addItem(withTitle:"语音播报回复",action:#selector(toggleSpeakReplies(_:)),keyEquivalent:"")
         speak.target=self
         speak.state=session.speakReplies ? .on:.off
@@ -128,6 +131,10 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
     @objc private func toggleAutoExecute(_ item:NSMenuItem){
         session.autoExecute.toggle()
         item.state=session.autoExecute ? .on:.off
+    }
+    @objc private func togglePreview(_ item:NSMenuItem){
+        session.earlyVision.toggle()
+        item.state=session.earlyVision ? .on:.off
     }
     @objc private func toggleSpeakReplies(_ item:NSMenuItem){
         session.speakReplies.toggle()
@@ -213,6 +220,28 @@ struct Panel:View {
     @ObservedObject var s:Session
     @ObservedObject private var journal=ActionJournal.shared
     @ObservedObject private var memory=MemoryStore.shared
+    @ObservedObject private var experience=InterfaceMemory.shared
+    private var experienceMenu: some View {
+        Menu {
+            Toggle("学习并使用操作经验",isOn:$experience.enabled)
+            Text("仅记录已核实的点击路线，保留 90 天")
+            if experience.storageError {Text("无法更新本地经验文件，请检查文件权限")}
+            Divider()
+            ForEach(Array(Set(experience.routes.map(\.bundle))).sorted(),id:\.self) { bundle in
+                let name=NSWorkspace.shared.urlForApplication(withBundleIdentifier:bundle)?
+                    .deletingPathExtension().lastPathComponent ?? bundle
+                Button("忘记「"+name+"」的操作经验"){experience.clear(bundle:bundle)}
+            }
+            Button("清空全部操作经验",role:.destructive){experience.clear()}
+                .disabled(experience.routes.isEmpty && !experience.storageError)
+        } label: {
+            Text(experience.storageError ? "经验存储异常" :
+                    (experience.enabled ? "操作经验 \(experience.routes.count)" : "经验已关"))
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("只在本机保存操作特征。关闭后停止学习和使用，已有记录保留。")
+    }
     var openCommandBar:()->Void = {}
     private var downloadTargetTier:WhisperTier? {
         if s.whisperTier == .small || s.whisperTier == .largeV3Turbo {
@@ -321,7 +350,8 @@ struct Panel:View {
                     Text("音色：\(VoiceSpeaker.shared.activeVoiceName)")
                         .lineLimit(1).truncationMode(.tail)
                     Spacer()
-                    Text("记忆 \(memory.items.count) 条")
+                    experienceMenu
+                    Text("偏好 \(memory.items.count)")
                     Button("清空"){memory.clearAll()}
                         .buttonStyle(.link)
                         .font(.system(size:10.5))

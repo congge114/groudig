@@ -30,6 +30,7 @@ struct DesktopSnapshot {
     let controlSummary: [String]
     let hits: [DesktopHit]
     let visibleApps: [String]
+    var sampleWindow: (@MainActor () async throws -> CGImage)? = nil
 
     private static func primaryMaxY() -> CGFloat {
         if let primary = NSScreen.screens.first(where: { abs($0.frame.origin.x) < 0.5 && abs($0.frame.origin.y) < 0.5 }) ?? NSScreen.screens.first {
@@ -56,6 +57,78 @@ struct DesktopSnapshot {
         let w = max(24, cgRect.width * CGFloat(min(1000, max(12, normW))) / 1000.0)
         let h = max(24, cgRect.height * CGFloat(min(1000, max(12, normH))) / 1000.0)
         return CGRect(x: x, y: primaryMaxY - topCG - h, width: w, height: h)
+    }
+}
+
+/// Only the last local sample is retained. No model calls, encoding, AX tree
+/// traversal or display capture inside the tracking loop.
+@MainActor
+final class WindowTracker {
+    struct Sample {
+        let windowID: CGWindowID
+        let pid: pid_t
+        let bounds: CGRect
+        let title: String
+        let captured: Double
+        let image: CGImage
+    }
+
+    private var task: Task<Void,Never>?
+    private(set) var latest: Sample?
+    private var revision = 0
+
+    func stop() {
+        revision += 1
+        task?.cancel()
+        task = nil
+    }
+
+    func start(_ frame: DesktopSnapshot) {
+        stop()
+        latest = nil
+        guard frame.sampleWindow != nil else {return}
+        let token = revision
+        task = Task { @MainActor [weak self] in
+            do {
+                while !Task.isCancelled {
+                    try await Task.sleep(nanoseconds: 165_000_000)
+                    guard let self, self.revision == token else {return}
+                    _ = try await self.sample(frame)
+                }
+            } catch {return}
+        }
+    }
+
+    func sample(_ frame: DesktopSnapshot) async throws -> CGImage? {
+        guard let read = frame.sampleWindow, let id = frame.windowID, let app = frame.app else {return nil}
+        let token = revision
+        let image = try await read()
+        try Task.checkCancellation()
+        guard revision == token else {throw CancellationError()}
+        latest = Sample(windowID:id, pid:app.processIdentifier, bounds:frame.cgRect,
+                        title:frame.windowTitle, captured:now(), image:image)
+        return image
+    }
+
+    /// Check the endpoint again even if He responded before the first timer tick.
+    func changed(_ frame: DesktopSnapshot, near region: CGRect?) async throws -> Bool {
+        stop()
+        guard frame.sampleWindow != nil else {return false}
+        let image: CGImage
+        if let last = latest, last.windowID == frame.windowID, last.pid == frame.app?.processIdentifier,
+           last.bounds == frame.cgRect, last.title == frame.windowTitle, now()-last.captured < 0.09 {
+            image = last.image
+        } else {
+            guard let next = try await sample(frame) else {return true}
+            image = next
+        }
+        guard let a = FrameMonitor.fingerprint(of:frame.cgImage),
+              let b = FrameMonitor.fingerprint(of:image) else {return true}
+        if let region {
+            return FrameMonitor.diffScore(from:a,to:b) >= 0.10 ||
+                FrameMonitor.regionDiffScore(from:a,to:b,normRect:region) >= 0.045
+        }
+        return FrameMonitor.isMeaningfulChange(from:a,to:b)
     }
 }
 
@@ -310,12 +383,13 @@ final class DesktopEngine {
         return names
     }
 
-    func capture(preferredApp: NSRunningApplication? = nil, fullScreen: Bool = false) async throws -> DesktopSnapshot {
+    func capture(preferredApp: NSRunningApplication? = nil, fullScreen: Bool = false, windowOnly: Bool = false, reusing sample: WindowTracker.Sample? = nil) async throws -> DesktopSnapshot {
         guard AXIsProcessTrusted() else { throw Problem("请允许 Groudig 使用辅助功能") }
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else { throw Problem("请允许 Groudig 录制屏幕") }
+        guard CGPreflightScreenCaptureAccess() || (!windowOnly && CGRequestScreenCaptureAccess()) else { throw Problem("请允许 Groudig 录制屏幕") }
         guard !NSScreen.screens.isEmpty else { throw Problem("无法读取显示器信息") }
 
         let selfPID = ProcessInfo.processInfo.processIdentifier
+        if preferredApp?.isTerminated == true {throw Problem("目标应用已退出，已停止操作")}
         let targetApp: NSRunningApplication? = {
             if let preferredApp, preferredApp.processIdentifier != selfPID, !preferredApp.isTerminated {
                 return preferredApp
@@ -325,6 +399,9 @@ final class DesktopEngine {
             return nil
         }()
 
+        if fullScreen, let targetApp, !targetApp.isActive {
+            throw Problem("目标应用在后台，已停止全屏查看")
+        }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
 
@@ -363,25 +440,47 @@ final class DesktopEngine {
                 w.owningApplication?.processID == pid && w.windowLayer == 0 &&
                 abs(w.frame.minX - axRect.minX) < 6 && abs(w.frame.minY - axRect.minY) < 6 &&
                 abs(w.frame.width - axRect.width) < 6 && abs(w.frame.height - axRect.height) < 6
-            } ?? content.windows.first { w in
-                w.owningApplication?.processID == pid && w.windowLayer == 0 && w.frame.width >= 120 && w.frame.height >= 90
             }
 
             if let w = matched {
+                if windowOnly {
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
+                          PrivacyShield.shared.blockReason(app:app,windowTitle:w.title ?? "")==nil,
+                          PrivacyShield.shared.blockReason(app:app,windowTitle:attr(axWin,kAXTitleAttribute) as? String ?? "")==nil
+                    else {throw Problem("窗口已变化或受隐私保护")}
+                }
                 let (hits, points, summary) = try await harvestControls(in: axWin, bounds: w.frame)
                 let config = SCStreamConfiguration()
-                let scale = min(2.0, 1360.0 / max(1, max(w.frame.width, w.frame.height)))
+                let scale = min(2.0, (windowOnly ? (hits.count <= 12 ? 768.0 : 1024.0) : 1360.0) / max(1, max(w.frame.width, w.frame.height)))
                 config.width = max(1, Int(w.frame.width * scale))
                 config.height = max(1, Int(w.frame.height * scale))
                 config.showsCursor = false
                 config.ignoreShadowsSingleWindow = true
-                let shot = try await SCScreenshotManager.captureImage(
-                    contentFilter: SCContentFilter(desktopIndependentWindow: w),
-                    configuration: config
-                )
+                let filter = SCContentFilter(desktopIndependentWindow:w)
+                let originalTitle = (attr(axWin,kAXTitleAttribute) as? String) ?? w.title ?? ""
+                let read: @MainActor () async throws -> CGImage = { [weak self] in
+                    guard let self, !app.isTerminated, !app.isHidden,
+                          let row = self.windowInfo(w.windowID, pid:pid), row.rect == w.frame,
+                          PrivacyShield.shared.blockReason(app:app,windowTitle:row.title) == nil
+                    else {throw Problem("目标窗口已变化或受隐私保护")}
+                    let image = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+                    try Task.checkCancellation()
+                    return image
+                }
+                let shot: CGImage
+                if let sample, sample.pid == pid, sample.windowID == w.windowID, sample.bounds == w.frame,
+                   sample.title == originalTitle, now()-sample.captured < 0.25,
+                   sample.image.width == config.width, sample.image.height == config.height {
+                    shot = sample.image
+                } else {
+                    shot = try await read()
+                }
                 try Task.checkCancellation()
                 let (data, mime) = try encodeImage(shot)
                 let title = (attr(axWin, kAXTitleAttribute) as? String) ?? w.title ?? ""
+                guard PrivacyShield.shared.blockReason(app:app,windowTitle:title) == nil else {
+                    throw Problem("当前窗口受隐私保护")
+                }
                 return DesktopSnapshot(
                     app: app,
                     appName: app.localizedName ?? "",
@@ -397,11 +496,15 @@ final class DesktopEngine {
                     points: points,
                     controlSummary: summary,
                     hits: hits,
-                    visibleApps: visibleAppNames()
+                    visibleApps: visibleAppNames(),
+                    sampleWindow: read
                 )
             }
         }
 
+        guard !windowOnly, fullScreen || targetApp == nil else {
+            throw Problem("未找到可核对的目标窗口，已停止查看")
+        }
         // Full-screen capture on the actual display containing the target window (or mouse / active screen),
         // excluding Groudig's own overlays so the model sees a clean desktop.
         guard let display = selectDisplay(
@@ -494,40 +597,15 @@ final class DesktopEngine {
         return eventCounter
     }
 
-    private func supportsAXPress(_ node: AXUIElement) -> Bool {
-        var names: CFArray?
-        guard AXUIElementCopyActionNames(node, &names) == .success,
-              let list = names as? [String] else { return false }
-        return list.contains(kAXPressAction as String)
+    private func windowInfo(_ id: CGWindowID, pid: pid_t) -> (rect:CGRect,title:String)? {
+        guard let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow,id) as? [[String:Any]])?.first,
+              row[kCGWindowOwnerPID as String] as? pid_t == pid,
+              row[kCGWindowIsOnscreen as String] as? Bool == true,
+              let bounds = row[kCGWindowBounds as String] as? [String:Any],
+              let rect = CGRect(dictionaryRepresentation:bounds as CFDictionary) else {return nil}
+        return (rect,row[kCGWindowName as String] as? String ?? "")
     }
 
-    private func tryAXPress(hit: DesktopHit?, at cgPoint: CGPoint, app: NSRunningApplication?) -> Bool {
-        let pressableRoles: Set<String> = [
-            "AXButton", "AXCheckBox", "AXRadioButton", "AXLink",
-            "AXMenuItem", "AXMenuButton", "AXPopUpButton", "AXDisclosureTriangle", "AXTabButton"
-        ]
-        if let hit {
-            if let role = attr(hit.node, kAXRoleAttribute) as? String,
-               pressableRoles.contains(role),
-               supportsAXPress(hit.node),
-               AXUIElementPerformAction(hit.node, kAXPressAction as CFString) == .success {
-                return true
-            }
-        }
-        guard let pid = app?.processIdentifier else { return false }
-        var probed: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(cgPoint.x), Float(cgPoint.y), &probed) == .success,
-              let node = probed else { return false }
-        if let role = attr(node, kAXRoleAttribute) as? String,
-           pressableRoles.contains(role),
-           supportsAXPress(node),
-           AXUIElementPerformAction(node, kAXPressAction as CFString) == .success {
-            return true
-        }
-        return false
-    }
-
-    /// Resolves the topmost visible non-Groudig window (including popovers & menus) under `cgPoint`.
     func resolveTargetWindow(
         at cgPoint: CGPoint,
         preferredApp: NSRunningApplication? = nil,
@@ -535,8 +613,6 @@ final class DesktopEngine {
     ) -> (pid: pid_t, windowID: CGWindowID)? {
         let selfPID = ProcessInfo.processInfo.processIdentifier
         if let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] {
-            var preferredMatch: (pid: pid_t, windowID: CGWindowID)?
-            var topmostMatch: (pid: pid_t, windowID: CGWindowID)?
             for row in rows {
                 guard let ownerPID = row[kCGWindowOwnerPID as String] as? pid_t,
                       ownerPID != selfPID,
@@ -549,19 +625,10 @@ final class DesktopEngine {
                       let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary),
                       rect.width >= 8, rect.height >= 8,
                       rect.contains(cgPoint) else { continue }
-                if let preferredWindowID, wid == preferredWindowID {
-                    preferredMatch = (ownerPID, wid)
-                    break
-                }
-                if topmostMatch == nil {
-                    topmostMatch = (ownerPID, wid)
-                }
+                if let widWanted=preferredWindowID, wid != widWanted { continue }
+                if let app=preferredApp, (app.isTerminated || ownerPID != app.processIdentifier) {continue}
+                return (ownerPID,wid)
             }
-            if let preferredMatch { return preferredMatch }
-            if let topmostMatch { return topmostMatch }
-        }
-        if let app = preferredApp, !app.isTerminated, let wid = preferredWindowID {
-            return (app.processIdentifier, wid)
         }
         return nil
     }
@@ -581,6 +648,25 @@ final class DesktopEngine {
         return flags
     }
 
+    // AppKit needs both the destination window number and a top-left local point.
+    // This optional macOS symbol is unavailable on some systems. Never use global mouse events.
+    private static let setLocalPoint: (@convention(c) (CGEvent, CGPoint) -> Void)? = {
+        guard let sym=dlsym(UnsafeMutableRawPointer(bitPattern:-2),"CGEventSetWindowLocation") else {return nil}
+        return unsafeBitCast(sym,to:(@convention(c)(CGEvent,CGPoint)->Void).self)
+    }()
+    private func route(_ event:CGEvent,windowID:CGWindowID,at p:CGPoint) throws {
+        guard let setPoint=Self.setLocalPoint,
+              let row=(CGWindowListCopyWindowInfo(.optionIncludingWindow,windowID) as? [[String:Any]])?.first,
+              let bounds=row[kCGWindowBounds as String] as? [String:Any],
+              let rect=CGRect(dictionaryRepresentation:bounds as CFDictionary) else {
+            throw Problem("无法向目标窗口单独发送鼠标事件，已停止")
+        }
+        event.setIntegerValueField(.eventSourceUserData,value:GlobalHotkeys.syntheticTag)
+        event.location=p
+        setPoint(event,CGPoint(x:p.x-rect.minX,y:p.y-rect.minY))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer,value:Int64(windowID))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent,value:Int64(windowID))
+    }
     private func makeMouseEvent(
         type: CGEventType,
         at cgPoint: CGPoint,
@@ -592,39 +678,21 @@ final class DesktopEngine {
         deltaX: Int64 = 0,
         deltaY: Int64 = 0
     ) throws -> CGEvent {
-        guard let ev = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: cgPoint, mouseButton: button) else {
-            throw Problem("无法创建虚拟光标鼠标事件")
+        guard let kind=NSEvent.EventType(rawValue:UInt(type.rawValue)),
+              let ev=NSEvent.mouseEvent(with:kind,location:.zero,modifierFlags:[],timestamp:now(),
+                  windowNumber:Int(windowID),context:nil,eventNumber:Int(eventNumber),clickCount:Int(clickState),
+                  pressure:type == .leftMouseDown || type == .rightMouseDown ? 1:0)?.cgEvent else {
+            throw Problem("无法创建独立鼠标事件")
         }
+        try route(ev,windowID:windowID,at:cgPoint)
         ev.flags = flags
         ev.setIntegerValueField(.mouseEventClickState, value: clickState)
         ev.setIntegerValueField(.mouseEventNumber, value: eventNumber)
-        ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
-        ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
         if deltaX != 0 { ev.setIntegerValueField(.mouseEventDeltaX, value: deltaX) }
         if deltaY != 0 { ev.setIntegerValueField(.mouseEventDeltaY, value: deltaY) }
         return ev
     }
 
-    private func restoreHardwareCursor(_ point: CGPoint?) {
-        if let point {
-            CGWarpMouseCursorPosition(point)
-        }
-        CGAssociateMouseAndMouseCursorPosition(1)
-    }
-
-    func ensureFocused(_ app: NSRunningApplication?) async {
-        guard let app, !app.isTerminated, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-            app.activate()
-            try? await Task.sleep(nanoseconds: 100_000_000)
-        }
-    }
-
-    /// Clicks using the independent blue virtual cursor without moving the user's hardware mouse:
-    /// 1) AX `kAXPressAction` for native unmodified single-click controls (100% background).
-    /// 2) Process-targeted `CGEvent.postToPid(pid)` with window ID & modifiers (never warps hardware cursor).
-    /// 3) Atomic HID click + immediate cursor restore (<40ms) only when explicitly requested (`forceAtomicFallback`)
-    ///    or when no owning process window exists (bare desktop).
     func performClick(
         at cgPoint: CGPoint,
         app: NSRunningApplication?,
@@ -634,8 +702,7 @@ final class DesktopEngine {
         clickCount: Int = 1,
         modifiers: [String] = [],
         label: String,
-        stripFrame: NSRect,
-        forceAtomicFallback: Bool = false
+        stripFrame: NSRect
     ) async throws {
         try Task.checkCancellation()
         let cocoaPt = Self.cocoaPoint(fromCG: cgPoint)
@@ -647,31 +714,11 @@ final class DesktopEngine {
         try await ActionPointer.desktop.glide(from: CGPoint(x: stripFrame.midX, y: stripFrame.minY), to: cocoaPt, label: label, pressed: false)
         try Task.checkCancellation()
 
-        if forceAtomicFallback {
-            try await performAtomicClickFallback(
-                at: cgPoint,
-                app: app,
-                button: button,
-                clickCount: taps,
-                modifiers: modifiers,
-                label: label
-            )
-            return
-        }
-
-        // Tier 1: Accessibility press (completely decoupled from hardware mouse pointer; skipped for modifiers/right/multi-click).
-        if !isRight && taps == 1 && modifierFlags.isEmpty {
-            ActionPointer.desktop.setBadge(label: label, pressed: true)
-            ScreenAnnotator.shared.showRipple(at: cocoaPt, secondary: false)
-            if tryAXPress(hit: hit, at: cgPoint, app: app) {
-                try await Task.sleep(nanoseconds: 95_000_000)
-                ActionPointer.desktop.setBadge(label: label, pressed: false)
-                return
+        if let hit {
+            guard let current=cocoaCenter(of:hit.node),hypot(current.cg.x-cgPoint.x,current.cg.y-cgPoint.y)<3 else {
+                throw Problem("控件位置已变化，已停止点击")
             }
-            ActionPointer.desktop.setBadge(label: label, pressed: false)
         }
-
-        // Tier 2: Process-targeted CGEvent.postToPid (zero hardware mouse warp).
         if let target = resolveTargetWindow(at: cgPoint, preferredApp: app, preferredWindowID: windowID) {
             ActionPointer.desktop.setBadge(label: label, pressed: true)
             ScreenAnnotator.shared.showRipple(at: cocoaPt, secondary: isRight)
@@ -719,8 +766,9 @@ final class DesktopEngine {
                     eventNumber: evNum,
                     flags: modifierFlags
                 )
+                try Task.checkCancellation()
                 down.postToPid(target.pid)
-                try await Task.sleep(nanoseconds: 24_000_000)
+                try? await Task.sleep(nanoseconds: 24_000_000)
                 up.postToPid(target.pid)
                 ActionPointer.desktop.setBadge(label: label, pressed: false)
                 if tap < taps {
@@ -731,84 +779,7 @@ final class DesktopEngine {
             return
         }
 
-        // Tier 3: Last resort when clicking bare desktop with no owning window — atomic click + immediate cursor restore.
-        try await performAtomicClickFallback(
-            at: cgPoint,
-            app: app,
-            button: button,
-            clickCount: taps,
-            modifiers: modifiers,
-            label: label
-        )
-    }
-
-    /// Atomic HID click fallback (save real cursor -> focus -> HID click -> instant `CGWarpMouseCursorPosition` restore in <40ms).
-    /// Invoke ONLY when frame-diff confirms a Chromium/Electron/WebKit `postToPid` click produced zero UI change,
-    /// or when clicking bare desktop with no owning window.
-    func performAtomicClickFallback(
-        at cgPoint: CGPoint,
-        app: NSRunningApplication?,
-        button: MouseActionButton = .left,
-        clickCount: Int = 1,
-        modifiers: [String] = [],
-        label: String = "点击",
-        stripFrame: NSRect? = nil
-    ) async throws {
-        try Task.checkCancellation()
-        let cocoaPt = Self.cocoaPoint(fromCG: cgPoint)
-        let isRight = button == .right
-        let taps = max(1, min(3, clickCount))
-        let modifierFlags = Self.parseModifierFlags(modifiers)
-
-        if let stripFrame {
-            try await ActionPointer.desktop.glide(from: CGPoint(x: stripFrame.midX, y: stripFrame.minY), to: cocoaPt, label: label, pressed: false)
-            try Task.checkCancellation()
-        }
-
-        // Focus BEFORE touching the hardware cursor so activation latency stays outside the <40ms warp window.
-        await ensureFocused(app)
-        try Task.checkCancellation()
-
-        ActionPointer.desktop.setBadge(label: label, pressed: true)
-        ScreenAnnotator.shared.showRipple(at: cocoaPt, secondary: isRight)
-        defer { ActionPointer.desktop.setBadge(label: label, pressed: false) }
-
-        let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
-        let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
-        let cgButton: CGMouseButton = isRight ? .right : .left
-
-        let savedHardwareCursor = CGEvent(source: nil)?.location
-        var cursorRestored = false
-        func finishCursorRestore() {
-            guard !cursorRestored else { return }
-            cursorRestored = true
-            restoreHardwareCursor(savedHardwareCursor)
-        }
-        CGAssociateMouseAndMouseCursorPosition(0)
-        defer { finishCursorRestore() }
-
-        CGWarpMouseCursorPosition(cgPoint)
-        for tap in 1...taps {
-            guard let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: cgPoint, mouseButton: cgButton),
-                  let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: cgPoint, mouseButton: cgButton) else {
-                throw Problem("无法创建鼠标点击事件")
-            }
-            let evNum = nextEventNumber()
-            down.flags = modifierFlags
-            up.flags = modifierFlags
-            down.setIntegerValueField(.mouseEventClickState, value: Int64(tap))
-            up.setIntegerValueField(.mouseEventClickState, value: Int64(tap))
-            down.setIntegerValueField(.mouseEventNumber, value: evNum)
-            up.setIntegerValueField(.mouseEventNumber, value: evNum)
-            down.post(tap: .cghidEventTap)
-            try await Task.sleep(nanoseconds: 12_000_000)
-            up.post(tap: .cghidEventTap)
-            if tap < taps {
-                try await Task.sleep(nanoseconds: 12_000_000)
-            }
-        }
-        finishCursorRestore()
-        try await Task.sleep(nanoseconds: 70_000_000)
+        throw Problem("没有可验证的目标窗口，已停止点击")
     }
 
     /// Glides the blue virtual cursor to `cgPoint` and delivers background `mouseMoved` events via `postToPid`
@@ -854,7 +825,7 @@ final class DesktopEngine {
                 }
                 try await Task.sleep(nanoseconds: 18_000_000)
             }
-        }
+        } else {throw Problem("未找到悬停窗口")}
         try await Task.sleep(nanoseconds: 160_000_000)
     }
 
@@ -959,9 +930,8 @@ final class DesktopEngine {
 
         let selfPID = ProcessInfo.processInfo.processIdentifier
         let targetApp: NSRunningApplication? = {
-            if let app, !app.isTerminated, app.processIdentifier != selfPID { return app }
-            if let front = NSWorkspace.shared.frontmostApplication, front.processIdentifier != selfPID { return front }
-            return nil
+            guard let app,!app.isTerminated,app.processIdentifier != selfPID else {return nil}
+            return app
         }()
         guard let targetApp else { throw Problem("未找到可操作菜单栏的目标应用") }
 
@@ -1011,6 +981,7 @@ final class DesktopEngine {
             throw Problem("菜单项「\(matchedTrail.joined(separator: " → "))」当前不可用")
         }
 
+        try Task.checkCancellation()
         let err = AXUIElementPerformAction(current, kAXPressAction as CFString)
         guard err == .success else {
             if openedForDiscovery {
@@ -1081,6 +1052,46 @@ final class DesktopEngine {
         return nil
     }
 
+    // PID-routed keys still follow the recipient's key window. Verify that it
+    // matches the captured AX window before each write, shortcut and Return.
+    private func keyboardDestination(_ app:NSRunningApplication?, _ id:CGWindowID?) throws -> (pid:pid_t,root:AXUIElement,window:AXUIElement) {
+        try Task.checkCancellation()
+        guard let app, !app.isTerminated, !app.isHidden, app.processIdentifier != getpid(),
+              let id, let info=windowInfo(id,pid:app.processIdentifier) else {
+            throw Problem("无法确认键盘的目标窗口，已停止输入")
+        }
+        let root=AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root,0.25)
+        guard let ref=attr(root,kAXFocusedWindowAttribute) ?? attr(root,kAXMainWindowAttribute),
+              CFGetTypeID(ref)==AXUIElementGetTypeID() else {throw Problem("目标应用没有可用的键盘窗口")}
+        let window=ref as! AXUIElement
+        var origin=CGPoint.zero, size=CGSize.zero
+        guard let pos=attr(window,kAXPositionAttribute),let extent=attr(window,kAXSizeAttribute),
+              CFGetTypeID(pos)==AXValueGetTypeID(),CFGetTypeID(extent)==AXValueGetTypeID(),
+              AXValueGetValue(pos as! AXValue,.cgPoint,&origin),AXValueGetValue(extent as! AXValue,.cgSize,&size),
+              abs(info.rect.minX-origin.x)<6,abs(info.rect.minY-origin.y)<6,
+              abs(info.rect.width-size.width)<6,abs(info.rect.height-size.height)<6,
+              PrivacyShield.shared.blockReason(app:app,windowTitle:info.title)==nil,
+              PrivacyShield.shared.blockReason(app:app,windowTitle:attr(window,kAXTitleAttribute) as? String ?? "")==nil
+        else {throw Problem("目标窗口已切换或受隐私保护，已停止输入")}
+        return (app.processIdentifier,root,window)
+    }
+
+    private func focusedField(_ root:AXUIElement) -> AXUIElement? {
+        guard let ref=attr(root,kAXFocusedUIElementAttribute),CFGetTypeID(ref)==AXUIElementGetTypeID() else {return nil}
+        return (ref as! AXUIElement)
+    }
+
+    private func validField(_ field:AXUIElement, window:AXUIElement, pid:pid_t) -> Bool {
+        var owner:pid_t=0
+        guard AXUIElementGetPid(field,&owner) == .success,owner==pid,
+              let parent=attr(field,kAXWindowAttribute),CFEqual(parent,window),
+              attr(field,kAXEnabledAttribute) as? Bool != false,
+              attr(field,kAXSubroleAttribute) as? String != "AXSecureTextField",
+              let role=attr(field,kAXRoleAttribute) as? String else {return false}
+        return ["AXTextField","AXTextArea","AXSearchField","AXComboBox"].contains(role)
+    }
+
     func performType(
         text: String,
         at cgPoint: CGPoint?,
@@ -1091,97 +1102,93 @@ final class DesktopEngine {
         submit: Bool,
         stripFrame: NSRect
     ) async throws {
-        try Task.checkCancellation()
-        await ensureFocused(app)
-
-        // Focus via AX attribute first when we have an AX text control, then non-warping postToPid click for caret placement.
-        if let hit {
-            _ = AXUIElementSetAttributeValue(hit.node, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        let dest=try keyboardDestination(app,windowID)
+        var field=hit?.node
+        if field == nil, let point=cgPoint {
+            var element:AXUIElement?
+            AXUIElementCopyElementAtPosition(dest.root,Float(point.x),Float(point.y),&element)
+            field=element
         }
-        if let cgPoint {
-            try await performClick(at: cgPoint, app: app, hit: nil, windowID: windowID, button: .left, clickCount: 1, label: "输入", stripFrame: stripFrame)
-            try await Task.sleep(nanoseconds: 55_000_000)
+        if cgPoint == nil && field == nil {field=focusedField(dest.root)}
+        guard let field,validField(field,window:dest.window,pid:dest.pid) else {
+            throw Problem("无法确认可编辑的普通输入框，已停止输入")
         }
-
-        if clearFirst {
-            try await performHotkey("cmd+a")
-            try await Task.sleep(nanoseconds: 40_000_000)
-            try await performHotkey("delete")
-            try await Task.sleep(nanoseconds: 40_000_000)
+        func verify(_ requireFocus:Bool) throws {
+            let current=try keyboardDestination(app,windowID)
+            guard CFEqual(current.window,dest.window),validField(field,window:current.window,pid:dest.pid),
+                  !requireFocus || focusedField(current.root).map({CFEqual($0,field)}) == true else {
+                throw Problem("输入框已变化，已停止发送按键")
+            }
         }
-
-        if !text.isEmpty {
-            let isSimpleASCII = text.count <= 48 && !text.contains("\n") && text.unicodeScalars.allSatisfy { $0.value >= 32 && $0.value < 127 }
-            if isSimpleASCII {
-                try await typeUnicodeDirect(text)
+        if let point=cgPoint,submit || !clearFirst {
+            try await performClick(at:point,app:app,hit:hit,windowID:windowID,label:"输入",stripFrame:stripFrame)
+        }
+        try verify(submit)
+        let old=attr(field,kAXValueAttribute) as? String
+        let key=clearFirst ? kAXValueAttribute : kAXSelectedTextAttribute
+        var writable=DarwinBoolean(false)
+        let direct=AXUIElementIsAttributeSettable(field,key as CFString,&writable) == .success && writable.boolValue
+        if clearFirst || !text.isEmpty {
+            if direct {
+                guard AXUIElementSetAttributeValue(field,key as CFString,text as CFString) == .success else {
+                    throw Problem("目标应用拒绝后台输入，已停止")
+                }
             } else {
-                try await pastePreservingClipboard(text)
-            }
-        }
-
-        if submit {
-            try await Task.sleep(nanoseconds: 70_000_000)
-            try await performHotkey("return")
-        }
-        try await Task.sleep(nanoseconds: 80_000_000)
-    }
-
-    private func typeUnicodeDirect(_ text: String) async throws {
-        let utf16 = Array(text.utf16)
-        let chunkSize = 12
-        var offset = 0
-        while offset < utf16.count {
-            try Task.checkCancellation()
-            let end = min(utf16.count, offset + chunkSize)
-            var slice = Array(utf16[offset..<end])
-            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
-                throw Problem("无法创建键盘输入事件")
-            }
-            down.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-            up.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: &slice)
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-            offset = end
-            try await Task.sleep(nanoseconds: 14_000_000)
-        }
-    }
-
-    private func pastePreservingClipboard(_ text: String) async throws {
-        let pb = NSPasteboard.general
-        let savedItems: [[NSPasteboard.PasteboardType: Data]] = (pb.pasteboardItems ?? []).map { item in
-            var dict = [NSPasteboard.PasteboardType: Data]()
-            for type in item.types {
-                if let data = item.data(forType: type) {
-                    dict[type] = data
-                }
-            }
-            return dict
-        }
-
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        let changeCount = pb.changeCount
-
-        try await performHotkey("cmd+v")
-        try await Task.sleep(nanoseconds: 140_000_000)
-
-        if pb.changeCount == changeCount {
-            pb.clearContents()
-            if !savedItems.isEmpty {
-                let restored = savedItems.map { dict -> NSPasteboardItem in
-                    let item = NSPasteboardItem()
-                    for (type, data) in dict {
-                        item.setData(data, forType: type)
+                try verify(true)
+                if clearFirst {
+                    try await performHotkey("cmd+a",app:app,windowID:windowID)
+                    try verify(true)
+                    guard let old,old.isEmpty || (attr(field,kAXSelectedTextAttribute) as? String)==old else {
+                        throw Problem("未确认已选中原文，已停止输入")
                     }
-                    return item
+                    if text.isEmpty && !old.isEmpty {try await performHotkey("delete",app:app,windowID:windowID)}
                 }
-                pb.writeObjects(restored)
+                // Split at Character boundaries so a surrogate pair is never separated.
+                var chunk=[UniChar]()
+                for char in text {
+                    let units=Array(String(char).utf16)
+                    if chunk.count+units.count>16 && !chunk.isEmpty {
+                        try verify(true)
+                        try await sendKeys(pid:dest.pid,code:0,unicode:chunk)
+                        chunk.removeAll(keepingCapacity:true)
+                    }
+                    chunk.append(contentsOf:units)
+                }
+                if !chunk.isEmpty {
+                    try verify(true)
+                    try await sendKeys(pid:dest.pid,code:0,unicode:chunk)
+                }
             }
+            try await Task.sleep(nanoseconds:65_000_000)
+            try verify(submit)
+            guard let value=attr(field,kAXValueAttribute) as? String,
+                  clearFirst ? value==text : value.contains(text) && (value != old || direct)
+            else {throw Problem("未能核实输入结果，已停止后续操作")}
+        }
+        if submit {
+            try verify(true)
+            try await performHotkey("return",app:app,windowID:windowID)
         }
     }
 
-    func performHotkey(_ combo: String) async throws {
+    private func sendKeys(pid:pid_t,code:CGKeyCode,flags:CGEventFlags=[],unicode:[UniChar]=[]) async throws {
+        try Task.checkCancellation()
+        guard let down=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:true),
+              let up=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:false) else {throw Problem("无法创建键盘事件")}
+        for event in [down,up] {
+            event.flags=flags
+            event.setIntegerValueField(.eventSourceUserData,value:GlobalHotkeys.syntheticTag)
+            if !unicode.isEmpty {
+                unicode.withUnsafeBufferPointer {event.keyboardSetUnicodeString(stringLength:$0.count,unicodeString:$0.baseAddress!)}
+            }
+        }
+        down.postToPid(pid)
+        // Always pair a key-down, including on cancellation.
+        up.postToPid(pid)
+        try await Task.sleep(nanoseconds:unicode.isEmpty ? 65_000_000 : 14_000_000)
+    }
+
+    func performHotkey(_ combo: String, app:NSRunningApplication?, windowID:CGWindowID?) async throws {
         try Task.checkCancellation()
         let parts = combo.lowercased()
             .replacingOccurrences(of: " ", with: "")
@@ -1203,16 +1210,8 @@ final class DesktopEngine {
         guard let code = Self.keyCodeMap[keyName] else {
             throw Problem("不支持的按键：" + keyName)
         }
-        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) else {
-            throw Problem("无法创建快捷键事件")
-        }
-        down.flags = flags
-        up.flags = flags
-        down.post(tap: .cghidEventTap)
-        try await Task.sleep(nanoseconds: 28_000_000)
-        up.post(tap: .cghidEventTap)
-        try await Task.sleep(nanoseconds: 65_000_000)
+        let dest=try keyboardDestination(app,windowID)
+        try await sendKeys(pid:dest.pid,code:code,flags:flags)
     }
 
     func performScroll(
@@ -1246,9 +1245,7 @@ final class DesktopEngine {
             for _ in 0..<ticks {
                 try Task.checkCancellation()
                 if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy * stepLines, wheel2: dx * stepLines, wheel3: 0) {
-                    ev.location = cgPoint
-                    ev.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(target.windowID))
-                    ev.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(target.windowID))
+                    try route(ev,windowID:target.windowID,at:cgPoint)
                     ev.postToPid(target.pid)
                 }
                 try await Task.sleep(nanoseconds: 28_000_000)
@@ -1257,20 +1254,7 @@ final class DesktopEngine {
             return
         }
 
-        // Last-resort fallback only if no process window exists.
-        let savedHardwareCursor = CGEvent(source: nil)?.location
-        if let move = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: cgPoint, mouseButton: .left) {
-            move.post(tap: .cghidEventTap)
-        }
-        for _ in 0..<ticks {
-            try Task.checkCancellation()
-            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy * stepLines, wheel2: dx * stepLines, wheel3: 0) {
-                ev.post(tap: .cghidEventTap)
-            }
-            try await Task.sleep(nanoseconds: 24_000_000)
-        }
-        restoreHardwareCursor(savedHardwareCursor)
-        try await Task.sleep(nanoseconds: 80_000_000)
+        throw Problem("没有可验证的目标窗口，已停止滚动")
     }
 
     func performDrag(
@@ -1303,6 +1287,10 @@ final class DesktopEngine {
             try await Task.sleep(nanoseconds: 22_000_000)
 
             let down = try makeMouseEvent(type: .leftMouseDown, at: startCG, button: .left, windowID: target.windowID, clickState: 1, eventNumber: evNum)
+            let release=try makeMouseEvent(type:.leftMouseUp,at:startCG,button:.left,windowID:target.windowID,clickState:1,eventNumber:evNum)
+            var released=false
+            defer {if !released {release.postToPid(target.pid)}}
+            try Task.checkCancellation()
             down.postToPid(target.pid)
             try await Task.sleep(nanoseconds: 45_000_000)
 
@@ -1327,38 +1315,14 @@ final class DesktopEngine {
 
             let up = try makeMouseEvent(type: .leftMouseUp, at: endCG, button: .left, windowID: target.windowID, clickState: 1, eventNumber: evNum)
             up.postToPid(target.pid)
+            released=true
             ActionPointer.desktop.moveDuringDrag(to: endCocoa)
             ScreenAnnotator.shared.showRipple(at: endCocoa)
             try await Task.sleep(nanoseconds: 90_000_000)
             return
         }
 
-        // Last-resort fallback if no target window exists — restore real cursor right after drop.
-        let savedHardwareCursor = CGEvent(source: nil)?.location
-        guard let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: startCG, mouseButton: .left) else {
-            throw Problem("无法创建拖拽事件")
-        }
-        down.post(tap: .cghidEventTap)
-        try await Task.sleep(nanoseconds: 40_000_000)
-        let steps = 14
-        for i in 1...steps {
-            try Task.checkCancellation()
-            let t = CGFloat(i) / CGFloat(steps)
-            let eased = t * t * (3 - 2 * t)
-            let cg = CGPoint(x: startCG.x + (endCG.x - startCG.x) * eased, y: startCG.y + (endCG.y - startCG.y) * eased)
-            let cocoa = Self.cocoaPoint(fromCG: cg)
-            ActionPointer.desktop.moveDuringDrag(to: cocoa)
-            ScreenAnnotator.shared.updateDragTrail(from: startCocoa, to: cocoa)
-            if let drag = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: cg, mouseButton: .left) {
-                drag.post(tap: .cghidEventTap)
-            }
-            try await Task.sleep(nanoseconds: 16_000_000)
-        }
-        if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: endCG, mouseButton: .left) {
-            up.post(tap: .cghidEventTap)
-        }
-        restoreHardwareCursor(savedHardwareCursor)
-        try await Task.sleep(nanoseconds: 90_000_000)
+        throw Problem("没有可验证的目标窗口，已停止拖动")
     }
 
     private static let keyCodeMap: [String: CGKeyCode] = [

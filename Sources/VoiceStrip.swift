@@ -120,6 +120,20 @@ final class VoiceStrip:NSPanel {
             if text.isEmpty {self.lyrics.clear()}
             else {self.lyrics.show(text,turn:turn,screen:self.screen,seconds:seconds)}
         }
+        session.previewWindow={ [weak self] app in
+            guard let self,app.processIdentifier==NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                  app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {throw Problem("前台窗口已切换")}
+            if let blocked=self.privacyBlockReason(for:app) {throw Problem(blocked)}
+            let frame=try await DesktopEngine.shared.capture(preferredApp:app,windowOnly:true)
+            try Task.checkCancellation()
+            guard frame.app?.processIdentifier==app.processIdentifier,frame.windowID != nil,!frame.isFullScreen,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier==app.processIdentifier,
+                  self.privacyBlockReason(for:app)==nil,
+                  PrivacyShield.shared.blockReason(app:app,windowTitle:frame.windowTitle)==nil else {
+                throw Problem("窗口已切换或受隐私保护，已停止查看")
+            }
+            return frame
+        }
         session.desktopAction={ [weak self] app,words,he,initial in
             guard let self else {throw Problem("浮窗已关闭")}
             return try await self.planDesktop(app,words:words,he:he,initial:initial)
@@ -403,46 +417,51 @@ final class VoiceStrip:NSPanel {
     }
 
     private func captureTransition(
-        before:FrameFingerprint?,
-        app:NSRunningApplication?,
-        fullScreen:Bool,
+        frame:DesktopSnapshot?,
+        tracker:WindowTracker,
         focusRect:CGRect?=nil,
         minWait:Double,
         maxWait:Double=1.4
-    ) async throws ->(transition:String,changed:Bool,latestFP:FrameFingerprint?) {
-        guard let before else {
-            if minWait > 0 {
-                try await Task.sleep(nanoseconds:UInt64(minWait*1_000_000_000))
-            }
-            return ("",true,nil)
-        }
+    ) async throws ->(transition:String,changed:Bool,stable:Bool) {
+        guard let frame, let before=FrameMonitor.fingerprint(of:frame.cgImage) else {return ("",true,false)}
         let settled=try await FrameMonitor.waitUntilSettled(
             initial:before,
-            minWait:minWait,
+            minWait:min(minWait,0.12),
             maxWait:maxWait,
-            pollInterval:0.24,
+            pollInterval:0.10,
             settleThreshold:0.008,
-            stableSamplesRequired:1,
+            stableSamplesRequired:2,
             focusRect:focusRect
-        ) { [weak self] in
-            let blocked=await MainActor.run { [weak self] in self?.privacyBlockReason(for:app) != nil }
-            if blocked {return nil}
-            let captured=try? await DesktopEngine.shared.capture(preferredApp:app,fullScreen:fullScreen)
-            return captured?.cgImage
+        ) {
+            if let reason=self.privacyBlockReason(for:frame.app) {throw Problem(reason)}
+            if frame.isFullScreen {
+                return try await DesktopEngine.shared.capture(preferredApp:frame.app,fullScreen:true).cgImage
+            }
+            return try await tracker.sample(frame)
         }
-        guard settled.samples > 0 else {
-            return ("",true,nil)
+        return (settled.transitionDescription,settled.changedFromInitial,settled.settled)
+    }
+
+    /// A moving clock elsewhere in the window should not invalidate a still-valid button.
+    private func actionRegion(_ action:Helium.Decision,frame:DesktopSnapshot,zoom:ZoomRegion?) -> CGRect? {
+        func region(_ id:Int?,_ x:Int?,_ y:Int?) -> CGRect? {
+            let pt:(Int,Int)
+            if let id,frame.points.indices.contains(id),frame.points[id].count>=3 {
+                pt=(frame.points[id][1],frame.points[id][2])
+            } else if let x,let y {
+                pt=zoom?.mapToParent(localX:x,localY:y) ?? (x,y)
+            } else {return nil}
+            return CGRect(x:pt.0-55,y:pt.1-55,width:110,height:110)
         }
-        let changed:Bool
-        let desc:String
-        if let after=settled.fingerprint {
-            changed=FrameMonitor.isMeaningfulChange(from:before,to:after,focusRect:focusRect)
-            desc=FrameMonitor.describeTransition(before:before,after:after,focusRect:focusRect)
-        } else {
-            changed=settled.changedFromInitial
-            desc=settled.transitionDescription
+        switch action {
+        case .click(let ids,let coords,_,_,_,_) where ids.count+coords.count==1:
+            return region(ids.first,coords.first?.0,coords.first?.1)
+        case .hover(let id,let x,let y,_),.type(_,let id,let x,let y,_,_,_):
+            return region(id,x,y)
+        case .scroll(_,_,let x,let y):
+            return region(nil,x ?? 500,y ?? 500)
+        default:return nil
         }
-        return (desc,changed,settled.fingerprint)
     }
 
     func undoLastAction() async throws ->String {
@@ -458,13 +477,15 @@ final class VoiceStrip:NSPanel {
                let match=NSWorkspace.shared.runningApplications.first(where:{ $0.localizedName == record.appName }) {
                 return match
             }
-            return NSWorkspace.shared.frontmostApplication
+            return nil
         }()
-        if let targetApp,targetApp.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            await DesktopEngine.shared.ensureFocused(targetApp)
+        guard let targetApp,targetApp.processIdentifier != getpid(),privacyBlockReason(for:targetApp)==nil else {
+            throw Problem("找不到原应用，已停止撤销")
         }
+        let target=try await DesktopEngine.shared.capture(preferredApp:targetApp)
         let combo=record.undoHint.suggestedHotkey ?? "cmd+z"
-        try await DesktopEngine.shared.performHotkey(combo)
+        try await DesktopEngine.shared.performHotkey(combo,app:targetApp,windowID:target.windowID)
+        InterfaceMemory.shared.undo(record.id)
         let appPrefix=record.appName.isEmpty ? "" : "\(record.appName) · "
         return "已撤销上一步（\(appPrefix)\(record.summary)）。"
     }
@@ -531,11 +552,18 @@ final class VoiceStrip:NSPanel {
     }
 
     private func planDesktop(_ app:NSRunningApplication?,words:String,he:Helium,initial:Helium.Decision) async throws ->String {
-        var currentApp=app
-        var snapshot:DesktopSnapshot?
+        var currentApp=session.initialSnapshot?.app ?? app
+        var snapshot=session.initialSnapshot
+        let tracker=WindowTracker()
+        var stalePlans=0
+        var checkForChanges=false
+        session.watchInput(in:currentApp)
         var activeZoom:ZoomRegion?=nil
         var decision=initial
         var progress=session.activeProgress
+        let memory=InterfaceMemory.shared
+        var trial=InterfaceMemory.Trial(generation:memory.generation)
+        trial.invalid = !memory.enabled || !progress.isEmpty
         var stepSignatures=[String:Int]()
         let maxSteps=12
         var stepsTaken=0
@@ -543,7 +571,8 @@ final class VoiceStrip:NSPanel {
         pointer.homeAnchor=orbAnchorOnScreen()
 
         defer {
-            GlobalHotkeys.shared.setAutomating(false)
+            tracker.stop()
+            if !Task.isCancelled {GlobalHotkeys.shared.setAutomating(false)}
             if !session.steeringPaused && !TeachCoach.shared.active {
                 pointer.setThinking(false)
                 pointer.rest(after:pointerRetractDelay)
@@ -559,18 +588,17 @@ final class VoiceStrip:NSPanel {
                 if stepsTaken > 0 || !progress.isEmpty {
                     pointer.setThinking(true,label:"观察界面")
                 }
-                let front=NSWorkspace.shared.frontmostApplication
-                if let front,front.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-                    currentApp=front
+                if currentApp==nil || currentApp?.processIdentifier==getpid() {
+                    currentApp=NSWorkspace.shared.frontmostApplication
                 }
-                session.activeTaskApp=currentApp
+                session.watchInput(in:currentApp,fullScreen:wantFull)
                 if let blocked=privacyBlockReason(for:currentApp) {
                     session.log("隐私保护已拦截截屏","lock.shield.fill")
                     return blocked
                 }
                 let targetLabel=wantFull ? "整个桌面" : (currentApp?.localizedName ?? "当前窗口")
                 session.showTask("正在查看 "+targetLabel)
-                let captured=try await DesktopEngine.shared.capture(preferredApp:currentApp,fullScreen:wantFull)
+                let captured=try await DesktopEngine.shared.capture(preferredApp:currentApp,fullScreen:wantFull,reusing:tracker.latest)
                 try Task.checkCancellation()
                 if let blocked=PrivacyShield.shared.blockReason(app:captured.app,windowTitle:captured.windowTitle) {
                     session.log("隐私保护已拦截敏感窗口","lock.shield.fill")
@@ -579,8 +607,12 @@ final class VoiceStrip:NSPanel {
                 snapshot=captured
                 currentApp=captured.app ?? currentApp
                 let som=prepareModelImage(for:captured)
-                let ctx="前台应用：\(captured.appName)\(captured.windowTitle.isEmpty ? "" : "（\(captured.windowTitle)）")；模式：\(captured.isFullScreen ? "全屏" : "单窗口")；已打开应用：\(captured.visibleApps.joined(separator:"、"))"
+                tracker.start(captured)
+                checkForChanges=true
+                let ctx="目标应用：\(captured.appName)\(captured.windowTitle.isEmpty ? "" : "（\(captured.windowTitle)）")；模式：\(captured.isFullScreen ? "全屏" : "单窗口")；已打开应用：\(captured.visibleApps.joined(separator:"、"))"
                 session.log("已捕获\(captured.isFullScreen ? "全屏" : "窗口")画面（SoM \(captured.hits.count) 个控件）","camera.viewfinder")
+                var verified=false
+                let prior=trial.invalid ? nil : session.priorControl(captured,words:words,after:trial.steps)
                 decision=try await session.decideDesktop(
                     he,
                     words:words,
@@ -589,11 +621,50 @@ final class VoiceStrip:NSPanel {
                     points:captured.points,
                     controls:captured.controlSummary,
                     context:ctx,
-                    progress:progress
+                    progress:progress,
+                    priorControl:prior,
+                    onVerified:{verified=true}
                 )
+                if verified,!trial.invalid,!trial.steps.isEmpty,!Task.isCancelled,
+                   let page=memory.page(captured),privacyBlockReason(for:currentApp)==nil,
+                   (try? await tracker.changed(captured,near:nil)) == false,!Task.isCancelled,
+                   memory.finish(trial,words:words,result:page,verified:verified) {
+                    session.log("已在本机记住 \(trial.steps.count) 步操作","brain")
+                }
             }
 
             try Task.checkCancellation()
+
+            switch decision {
+            case .click,.wait,.zoom,.answer:break
+            case .open where trial.steps.isEmpty:break
+            default:trial.invalid=true
+            }
+            switch decision {
+            case .click,.hover,.type,.hotkey,.menubar,.scroll,.drag:
+                guard let snap=snapshot else {decision = .screen(full:false);continue}
+                if snap.isFullScreen {
+                    guard currentApp?.isActive==true else {throw Problem("前台已切换，已停止全屏操作")}
+                    switch decision {
+                    case .type,.hotkey:decision = .screen(full:false);continue
+                    default:break
+                    }
+                }
+                if checkForChanges {
+                    let area=actionRegion(decision,frame:snap,zoom:activeZoom)
+                    if try await tracker.changed(snap,near:area) {
+                        stalePlans+=1
+                        guard stalePlans<=2 else {throw Problem("目标持续变化，已停止操作")}
+                        session.log("目标区域已变化，放弃旧坐标并重新观察","viewfinder")
+                        decision = .screen(full:snap.isFullScreen)
+                        continue
+                    }
+                    checkForChanges=false
+                }
+                if let blocked=privacyBlockReason(for:currentApp) {throw Problem(blocked)}
+                try Task.checkCancellation()
+            default:break
+            }
 
             switch decision {
             case .screen:
@@ -692,9 +763,13 @@ final class VoiceStrip:NSPanel {
                 guard confirmAction(title:"打开 "+name+"？",detail:words,actionTitle:"打开") else {return "未执行"}
                 session.showTask("正在打开 "+name)
                 let config=NSWorkspace.OpenConfiguration()
-                config.activates=true
+                config.activates = !followUp
                 let openedApp=try await NSWorkspace.shared.openApplication(at:url,configuration:config)
+                try Task.checkCancellation()
                 currentApp=openedApp
+                snapshot=nil
+                tracker.stop()
+                session.watchInput(in:currentApp)
                 ActionJournal.shared.record(
                     appName:openedApp.localizedName ?? name,
                     bundleID:openedApp.bundleIdentifier,
@@ -745,11 +820,15 @@ final class VoiceStrip:NSPanel {
                 let risk=SafetyGuard.riskReason(action:"click",detail:summary+" "+words)
                 guard confirmAction(title:"在\(snap.appName.isEmpty ? "当前界面" : snap.appName)中点击？",detail:summary,reason:risk) else {return "未执行"}
                 ScreenAnnotator.shared.clearAnnotations()
-                let beforeFP=FrameMonitor.fingerprint(of:snap.cgImage)
                 let focusRect:CGRect? = targets.first?.norm.map { n in
                     CGRect(x:max(0,n.0-60),y:max(0,n.1-60),width:120,height:120)
                 }
-                for target in targets {
+                var clicked=[String]()
+                for (index,target) in targets.enumerated() {
+                    if index>0,try await tracker.changed(snap,near:nil) {
+                        session.log("点击后界面已变化，重新定位剩余目标","viewfinder")
+                        break
+                    }
                     session.showTask("正在点击 "+target.label)
                     try await DesktopEngine.shared.performClick(
                         at:target.cg,
@@ -762,49 +841,40 @@ final class VoiceStrip:NSPanel {
                         label:target.label,
                         stripFrame:frame
                     )
+                    clicked.append(target.label)
                 }
-                var transition=try await captureTransition(
-                    before:beforeFP,
-                    app:currentApp,
-                    fullScreen:snap.isFullScreen,
+                let executed=clicked.joined(separator:" → ")
+                let transition=try await captureTransition(
+                    frame:snapshot,
+                    tracker:tracker,
                     focusRect:focusRect,
                     minWait:pointer.speed.settleDelay,
                     maxWait:1.4
                 )
-                if DesktopEngine.isWebOrElectronApp(currentApp),!transition.changed,let lastTarget=targets.last {
-                    session.log("Web/Electron 无变化，已原子补点","bolt.circle")
-                    try await DesktopEngine.shared.performAtomicClickFallback(
-                        at:lastTarget.cg,
-                        app:currentApp,
-                        button:right ? .right : .left,
-                        clickCount:clickCount,
-                        modifiers:modifiers,
-                        label:lastTarget.label
-                    )
-                    transition=try await captureTransition(
-                        before:beforeFP,
-                        app:currentApp,
-                        fullScreen:snap.isFullScreen,
-                        focusRect:focusRect,
-                        minWait:0.24,
-                        maxWait:1.0
-                    )
+                if !transition.changed {
+                    session.log("未检测到画面变化，不重复点击","cursorarrow")
                 }
                 let undoHint:UndoKind = {
-                    let lower=summary.lowercased()
+                    let lower=executed.lowercased()
                     if lower.contains("新建标签") || lower.contains("new tab") {return .closeTab}
                     if DesktopEngine.isWebOrElectronApp(currentApp) && targets.first?.hit?.role == "link" {return .backNavigation}
                     return .hotkey("cmd+z")
                 }()
-                ActionJournal.shared.record(
+                let record=ActionJournal.shared.record(
                     appName:snap.appName,
                     bundleID:(currentApp ?? snap.app)?.bundleIdentifier,
                     actionType:"click",
-                    summary:"点击 "+summary,
+                    summary:"点击 "+executed,
                     undoHint:undoHint
                 )
                 let suffix=transition.transition.isEmpty ? "" : "（\(transition.transition)）"
-                let step="已点击 \(summary)\(suffix)"
+                if !trial.invalid {
+                    let simple = !right && clickCount==1 && modifiers.isEmpty && ids.count==1 &&
+                        coords.isEmpty && risk==nil && targets.count==1 && targets.first?.hit != nil
+                    trial.add(page:simple ? memory.page(snap):nil,id:ids.first,
+                              changed:transition.changed && transition.stable,journalID:record.id)
+                }
+                let step="已点击 \(executed)\(suffix)"
                 progress.append(step)
                 session.activeProgress=progress
                 session.log(step,"cursorarrow.click")
@@ -831,7 +901,6 @@ final class VoiceStrip:NSPanel {
                 }()
                 guard let targetCG else {throw Problem("未定位到悬停目标")}
                 let desc=customLabel ?? targetHit?.label ?? "悬停"
-                let beforeFP=FrameMonitor.fingerprint(of:snap.cgImage)
                 let focusRect:CGRect? = resolvedNorm.map { n in CGRect(x:max(0,n.0-70),y:max(0,n.1-70),width:140,height:140) }
                 ScreenAnnotator.shared.clearAnnotations()
                 session.showTask("正在悬停 "+desc)
@@ -843,9 +912,8 @@ final class VoiceStrip:NSPanel {
                     stripFrame:frame
                 )
                 let transition=try await captureTransition(
-                    before:beforeFP,
-                    app:currentApp,
-                    fullScreen:snap.isFullScreen,
+                    frame:snapshot,
+                    tracker:tracker,
                     focusRect:focusRect,
                     minWait:0.28,
                     maxWait:1.0
@@ -881,7 +949,6 @@ final class VoiceStrip:NSPanel {
                 let risk=SafetyGuard.riskReason(action:"type",detail:text+" "+desc)
                 guard confirmAction(title:"输入文字？",detail:text,actionTitle:"输入",reason:risk) else {return "未执行"}
                 ScreenAnnotator.shared.clearAnnotations()
-                let beforeFP=snapshot.flatMap { FrameMonitor.fingerprint(of:$0.cgImage) }
                 session.showTask("正在输入…")
                 try await DesktopEngine.shared.performType(
                     text:text,
@@ -894,9 +961,8 @@ final class VoiceStrip:NSPanel {
                     stripFrame:frame
                 )
                 let transition=try await captureTransition(
-                    before:beforeFP,
-                    app:currentApp,
-                    fullScreen:snapshot?.isFullScreen ?? false,
+                    frame:snapshot,
+                    tracker:tracker,
                     minWait:0.28,
                     maxWait:1.2
                 )
@@ -921,14 +987,11 @@ final class VoiceStrip:NSPanel {
                 let risk=SafetyGuard.riskReason(action:"hotkey",detail:keys)
                 guard confirmAction(title:"按下快捷键 \(keys)？",detail:desc,reason:risk) else {return "未执行"}
                 ScreenAnnotator.shared.clearAnnotations()
-                let beforeFP=snapshot.flatMap { FrameMonitor.fingerprint(of:$0.cgImage) }
                 session.showTask("快捷键 "+desc)
-                await DesktopEngine.shared.ensureFocused(currentApp)
-                try await DesktopEngine.shared.performHotkey(keys)
+                try await DesktopEngine.shared.performHotkey(keys,app:currentApp,windowID:snapshot?.windowID)
                 let transition=try await captureTransition(
-                    before:beforeFP,
-                    app:currentApp,
-                    fullScreen:snapshot?.isFullScreen ?? false,
+                    frame:snapshot,
+                    tracker:tracker,
                     minWait:0.24,
                     maxWait:1.2
                 )
@@ -959,13 +1022,11 @@ final class VoiceStrip:NSPanel {
                 let risk=SafetyGuard.riskReason(action:"menubar",detail:joined)
                 guard confirmAction(title:"执行菜单命令？",detail:joined,reason:risk) else {return "未执行"}
                 ScreenAnnotator.shared.clearAnnotations()
-                let beforeFP=snapshot.flatMap { FrameMonitor.fingerprint(of:$0.cgImage) }
                 session.showTask("菜单 · "+(path.last ?? joined))
                 let executed=try await DesktopEngine.shared.performMenuBar(app:currentApp,path:path)
                 let transition=try await captureTransition(
-                    before:beforeFP,
-                    app:currentApp,
-                    fullScreen:snapshot?.isFullScreen ?? false,
+                    frame:snapshot,
+                    tracker:tracker,
                     minWait:0.26,
                     maxWait:1.3
                 )
@@ -1005,13 +1066,11 @@ final class VoiceStrip:NSPanel {
                     return CGPoint(x:snap.cgRect.midX,y:snap.cgRect.midY)
                 }()
                 ScreenAnnotator.shared.clearAnnotations()
-                let beforeFP=FrameMonitor.fingerprint(of:snap.cgImage)
                 session.showTask("正在滚动页面")
                 try await DesktopEngine.shared.performScroll(at:pt,app:currentApp,windowID:snap.windowID,direction:direction,amount:amount,stripFrame:frame)
                 let transition=try await captureTransition(
-                    before:beforeFP,
-                    app:currentApp,
-                    fullScreen:snap.isFullScreen,
+                    frame:snapshot,
+                    tracker:tracker,
                     minWait:0.22,
                     maxWait:1.0
                 )
@@ -1042,7 +1101,6 @@ final class VoiceStrip:NSPanel {
                 let desc=customLabel ?? "拖拽"
                 guard confirmAction(title:"执行拖拽？",detail:desc) else {return "未执行"}
                 ScreenAnnotator.shared.clearAnnotations()
-                let beforeFP=FrameMonitor.fingerprint(of:snap.cgImage)
                 session.showTask("正在"+desc)
                 try await DesktopEngine.shared.performDrag(
                     from:snap.cgPoint(normX:startNorm.0,normY:startNorm.1),
@@ -1053,9 +1111,8 @@ final class VoiceStrip:NSPanel {
                     stripFrame:frame
                 )
                 let transition=try await captureTransition(
-                    before:beforeFP,
-                    app:currentApp,
-                    fullScreen:snap.isFullScreen,
+                    frame:snapshot,
+                    tracker:tracker,
                     minWait:0.24,
                     maxWait:1.2
                 )

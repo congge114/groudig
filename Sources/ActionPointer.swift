@@ -416,25 +416,11 @@ extension ActionPointer {
             return event
         }
         let down=try event(.leftMouseDown),up=try event(.leftMouseUp)
-        window.sendEvent(down)
-        window.sendEvent(up)
+        guard let view=window.contentView?.hitTest(local) else {throw Problem("未定位到网页内容")}
+        view.mouseDown(with:down)
+        view.mouseUp(with:up)
     }
 
-    func clickProcess(_ pid:pid_t,at point:CGPoint,windowID:CGWindowID) throws {
-        guard let screen=NSScreen.screens.first else {throw Problem("无法确认显示器")}
-        let location=CGPoint(x:point.x,y:screen.frame.maxY-point.y)
-        func event(_ type:CGEventType)throws->CGEvent {
-            guard let event=CGEvent(mouseEventSource:nil,mouseType:type,mouseCursorPosition:location,mouseButton:.left) else {throw Problem("无法创建鼠标事件")}
-            event.flags=[]
-            event.setIntegerValueField(.mouseEventClickState,value:1)
-            event.setIntegerValueField(.mouseEventWindowUnderMousePointer,value:Int64(windowID))
-            event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent,value:Int64(windowID))
-            return event
-        }
-        let down=try event(.leftMouseDown),up=try event(.leftMouseUp)
-        down.postToPid(pid)
-        up.postToPid(pid)
-    }
     private func checkedWindow(_ app:NSRunningApplication,node:AXUIElement,at tip:CGPoint)throws->CGWindowID {
         guard let screen=NSScreen.screens.first else {throw Problem("无法确认显示器")}
         let p=CGPoint(x:tip.x,y:screen.frame.maxY-tip.y)
@@ -455,18 +441,15 @@ extension ActionPointer {
     private func performClicks(_ app:NSRunningApplication,from strip:NSRect,count:Int,
                                resolve:(Int)throws->(AXUIElement,String,CGPoint)) async throws {
         motion?.cancel()
-        var origin=CGPoint(x:strip.midX,y:strip.minY)
         defer {rest()}
         for i in 0..<count {
             try Task.checkCancellation()
             let (node,label,tip)=try resolve(i)
             onStep?(label,i+1,count,tip)
-            try await glide(from:origin,to:tip,label:label)
             guard !app.isTerminated,try center(node)==tip else {throw Problem("按钮已移动或无法点击 "+label)}
             let window=try checkedWindow(app,node:node,at:tip)
             try Task.checkCancellation()
-            try clickProcess(app.processIdentifier,at:tip,windowID:window)
-            origin=tip
+            try await DesktopEngine.shared.performClick(at:DesktopEngine.cgPoint(fromCocoa:tip),app:app,windowID:window,label:label,stripFrame:strip)
             try await Task.sleep(nanoseconds:115_000_000)
         }
         try await Task.sleep(nanoseconds:280_000_000)

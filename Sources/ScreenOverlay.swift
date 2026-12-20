@@ -336,7 +336,10 @@ final class GlobalHotkeys {
     var onEmergencyStop: (() -> Void)?
     var onToggleListening: (() -> Void)?
     var onToggleCommandBar: (() -> Void)?
-    var onMouseTakeover: (() -> Void)?
+    static let syntheticTag: Int64 = 0x47524F55444947
+    private var automationPID: pid_t?
+    private var entireDisplay = false
+    private var onTakeover: (() -> Void)?
 
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
@@ -344,8 +347,12 @@ final class GlobalHotkeys {
 
     func start() {
         guard globalKeyMonitor == nil else { return }
-        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            Task { @MainActor in self?.handleKey(event, isLocal: false) }
+        let inputs: NSEvent.EventTypeMask = [.keyDown,.leftMouseDown,.rightMouseDown,.otherMouseDown,
+                                             .leftMouseDragged,.rightMouseDragged,.otherMouseDragged,.scrollWheel]
+        globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: inputs) { [weak self] event in
+            // NSEvent monitors run on the main thread. Do not queue a delayed
+            // cancellation behind the next mouse-down, or block the user's event.
+            MainActor.assumeIsolated {self?.observe(event)}
         }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if self?.handleKey(event, isLocal: true) == true { return nil }
@@ -353,10 +360,28 @@ final class GlobalHotkeys {
         }
     }
 
-    // Independent virtual cursor operations never warp the user's real mouse,
-    // so the user stays free to move their own pointer without aborting Groudig.
-    func setAutomating(_ active: Bool) {}
-    func noteSyntheticMouse(_ cgPoint: CGPoint) {}
+    func setAutomating(_ active: Bool, app: NSRunningApplication? = nil, fullScreen: Bool = false,
+                       onConflict: (() -> Void)? = nil) {
+        automationPID = active ? app?.processIdentifier : nil
+        entireDisplay = active && fullScreen
+        onTakeover = active ? onConflict : nil
+    }
+
+    func observe(_ event: NSEvent) {
+        let cg = event.cgEvent
+        guard cg?.getIntegerValueField(.eventSourceUserData) != Self.syntheticTag,
+              cg?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else {return}
+        if event.type == .keyDown, handleKey(event,isLocal:false) {return}
+        guard let onTakeover, event.type != .mouseMoved else {return}
+        var pid = pid_t(truncatingIfNeeded: cg?.getIntegerValueField(.eventTargetUnixProcessID) ?? 0)
+        if pid <= 0 && event.type != .keyDown, let point = cg?.location {
+            pid = DesktopEngine.shared.resolveTargetWindow(at:point)?.pid ?? 0
+        }
+        if pid <= 0 {pid = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0}
+        guard entireDisplay || pid == automationPID else {return}
+        setAutomating(false)
+        onTakeover()
+    }
 
     @discardableResult
     private func handleKey(_ event: NSEvent, isLocal: Bool) -> Bool {

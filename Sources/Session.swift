@@ -106,6 +106,7 @@ final class Session:ObservableObject {
         let completed:[String]
         let app:NSRunningApplication?
         let wasOnScreen:Bool
+        let userTookOver:Bool
     }
     @Published var steeringPaused=false
     var activeGoal=""
@@ -155,6 +156,13 @@ final class Session:ObservableObject {
     @Published var transcript=""
     private var replyNumber=0
     private var streamNumber:Int?
+    func priorControl(_ frame:DesktopSnapshot, words:String, after prefix:[InterfaceMemory.Step]=[]) -> Int? {
+        let memory=InterfaceMemory.shared
+        guard memory.enabled,!memory.routes.isEmpty,
+              let id=memory.suggestion(for:memory.page(frame),words:words,after:prefix) else {return nil}
+        log("已匹配本机操作经验，交给 He 核对当前控件 #\(id)","brain")
+        return id
+    }
     func decideDesktop(
         _ he:Helium,
         words:String,
@@ -165,7 +173,9 @@ final class Session:ObservableObject {
         context:String?=nil,
         audioHint:String?=nil,
         alternative:String?=nil,
-        progress:[String]=[]
+        progress:[String]=[],
+        priorControl:Int?=nil,
+        onVerified:(()->Void)?=nil
     ) async throws ->Helium.Decision {
         let id=turn
         let sent=now()
@@ -188,6 +198,7 @@ final class Session:ObservableObject {
             controls:controls,
             context:context,
             memory:memoryPayload,
+            priorControl:priorControl,
             desktopContext:desktopCtxPayload,
             audioHint:audioHint,
             lastReplyAge:replyAge,
@@ -208,6 +219,8 @@ final class Session:ObservableObject {
         try Task.checkCancellation()
         guard turn==id else {throw CancellationError()}
         if result.answered,case .ignore=result.decision {resolveQuestion()}
+        if result.verified,case .answer(let reply)=result.decision,result.seconds != 0,
+           !reply.hasSuffix("？"),!reply.hasSuffix("?") {onVerified?()}
         captionSeconds=result.seconds
         return result.decision
     }
@@ -280,6 +293,176 @@ final class Session:ObservableObject {
     private var speculativeReady=false
     private var speculativeBusy=false
     private var earlyPlanning=true
+    // Only a front window, never a desktop fallback. No partial response has an execution path.
+    @Published var earlyVision=UserDefaults.standard.object(forKey:"GroudigEarlyVision") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(earlyVision,forKey:"GroudigEarlyVision")
+            if !earlyVision {resetDraft()}
+        }
+    }
+    var previewWindow:((NSRunningApplication) async throws ->DesktopSnapshot)?
+    private(set) var initialSnapshot:DesktopSnapshot?
+    private final class VisualDraft {
+        let app:NSRunningApplication
+        let question:String?
+        let started=now()
+        var frame:DesktopSnapshot?
+        var text=""
+        var capture:Task<Void,Never>?
+        var request:Task<Void,Never>?
+        var result:Helium.Outcome?
+        var finished=false
+        init(_ app:NSRunningApplication,_ question:String?){self.app=app;self.question=question}
+        func cancel(){capture?.cancel();request?.cancel()}
+        deinit {cancel()}
+    }
+    private var visualDraft:VisualDraft?
+
+    // Decide only whether a window is relevant. He still chooses the action and the target.
+    static func windowRequest(_ text:String)->Bool {
+        guard !text.contains("[unk]"),
+              text.range(of:#"^(?:嗯|请|麻烦你?|帮我|给我|你|能不能|可以|现在|小助手|groudig|please\s+)*(?:点击|点一下|点开|双击|右击|右键|单击|选中|勾选|拖动|拖拽|滚动|向[上下左右]滚|滑动|悬停|看看?(?:一下)?(?:当前|这个|屏幕|窗口)|在(?:当前|这个|屏幕|窗口)|click\b|scroll\b|drag\b|hover\b)"#,options:[.regularExpression,.caseInsensitive]) != nil else {return false}
+        return text.range(of:#"不要|先别|别点|停止|取消|不许|无需|不需要|不用|桌面|全屏|菜单栏|程序坞|\bdock\b|剪贴板|密码|验证码|银行卡|\b(?:cancel|stop|password)\b"#,options:[.regularExpression,.caseInsensitive])==nil
+    }
+
+    // Retain negations, arguments and punctuation inside a command. Only normalize
+    // courtesy words at its boundaries and pauses between Chinese characters.
+    static func requestKey(_ text:String)->String {
+        comparable(text)
+            .replacingOccurrences(of:#"^(?:请|麻烦你|帮我|给我)+"#,with:"",options:.regularExpression)
+            .replacingOccurrences(of:#"(?<=\p{Han})[,，、 ]+(?=\p{Han})"#,with:"",options:.regularExpression)
+            .replacingOccurrences(of:#"(?:谢谢|吧)$"#,with:"",options:.regularExpression)
+    }
+
+    // Intent equivalence is conservative. Only one model-selected, uniquely named, low-risk
+    // button may survive a wording change. Never match by edit distance or mere prefix.
+    static func sameButtonIntent(_ text:String,label:String,labels:[String])->Bool {
+        guard label.count>=2,labels.filter({$0==label}).count==1,
+              windowRequest(text),SafetyGuard.riskReason(action:"click",detail:text+label)==nil,
+              !labels.contains(where:{$0 != label && !$0.isEmpty && text.contains($0) && !label.contains($0)}) else {return false}
+        let target=NSRegularExpression.escapedPattern(for:label.replacingOccurrences(of:" ",with:""))
+        let action=#"^(?:请|麻烦你?|帮我|给我|你|现在)*(?:点击|点一下|单击|选中)(?:一下)?"#
+        let location=#"(?:(?:当前|这个)?(?:屏幕|窗口|界面)(?:上|中|里|上的|中的|里的)?)?(?:这个|那个)?"#
+        let restatement=#"(?:[,，、]?(?:把|将)[\p{Han}]{1,6}(?:换成|改成|设为|设置为|切换到)\1)?(?:吧|谢谢)?$"#
+        let pattern=action+location+"("+target+")(?:的)?(?:按钮|选项|按键)?"+restatement
+        let clean=comparable(text).replacingOccurrences(of:" ",with:"")
+        guard clean.range(of:#"不|别|取消|如果|但是|然后|再|而是|先|暂停|撤销|除了|并且|或者|也许|等一下"#,options:.regularExpression)==nil else {return false}
+        return clean.range(of:pattern,options:[.regularExpression,.caseInsensitive]) != nil
+    }
+
+    private func prepareVision(_ sample:Sample) {
+        guard let capture=previewWindow,let front=NSWorkspace.shared.frontmostApplication,
+              front.processIdentifier != ProcessInfo.processInfo.processIdentifier else {return}
+        if visualDraft==nil {
+            let plan=VisualDraft(front,pendingQuestion)
+            visualDraft=plan
+            plan.capture=Task { @MainActor [weak self,weak plan] in
+                guard let frame=try? await capture(front),!Task.isCancelled,let self,let plan,self.visualDraft===plan else {return}
+                plan.frame=frame
+                self.log("语音中已预取前台窗口","camera.viewfinder")
+            }
+        }
+        guard let plan=visualDraft,plan.request==nil,plan.app.processIdentifier==front.processIdentifier,
+              let snap=plan.frame,now()-plan.started<5,speculativeReady,!speculativeBusy,let client=speculative else {return}
+        let text=sample.free
+        let named=snap.hits.contains{$0.label.count>=2 && text.localizedCaseInsensitiveContains($0.label)}
+        guard named || (!sample.utterance.isEmpty && text.count>=5) || text.count>=10 else {return}
+        guard PrivacyShield.shared.blockReason(app:front,windowTitle:snap.windowTitle)==nil,
+              SafetyGuard.riskReason(action:"click",detail:text)==nil else {return}
+        let hint=sample.audioHint(for:listeningRange)
+        let question=plan.question
+        plan.text=text
+        speculativeBusy=true
+        log("流式语音与窗口同时送入 He","paperplane")
+        plan.request=Task { @MainActor [weak self,weak plan] in
+            defer {
+                plan?.finished=true
+                if self?.speculative===client {self?.speculativeBusy=false}
+            }
+            guard !Task.isCancelled,plan != nil,self?.visualDraft===plan,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier==front.processIdentifier else {return}
+            let result=try? await client.timedDecision(text,image:snap.imageData,mimeType:snap.mimeType,
+                points:snap.points,controls:snap.controlSummary,context:snap.appName,priorControl:self?.priorControl(snap,words:text),audioHint:hint,
+                pendingQuestion:question,preview:true)
+            if !Task.isCancelled {plan?.result=result}
+        }
+    }
+
+    private func firstVisualDecision(_ he:Helium,app:NSRunningApplication,words:String,alternative:String?,
+                                     hint:String?,plan:VisualDraft?) async throws ->Helium.Decision? {
+        guard let capture=previewWindow else {return nil}
+        watchInput(in:app)
+        let pid=app.processIdentifier
+        if let plan,plan.app.processIdentifier != pid {throw Problem("前台应用已切换，请重新说明目标。")}
+        let utterances=[words,alternative ?? words]
+        let canReuse=plan.map { draft in
+            guard draft.request != nil,draft.question==pendingQuestion,now()-draft.started<8,
+                  let frame=draft.frame else {return false}
+            let labels=frame.hits.map(\.label)
+            let all=[draft.text]+utterances
+            return all.allSatisfy{Self.requestKey($0)==Self.requestKey(words)} ||
+                Set(labels.filter{$0.count>=2 && draft.text.localizedCaseInsensitiveContains($0)}).contains { label in
+                    all.allSatisfy{Self.sameButtonIntent($0,label:label,labels:labels)}
+                }
+        } ?? false
+        if canReuse,let plan {
+            let limit=now()+2.4
+            while !plan.finished && now()<limit {try await Task.sleep(nanoseconds:20_000_000)}
+        }
+        try Task.checkCancellation()
+        guard earlyVision,NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else {throw Problem("前台应用已切换或预判已关闭。")}
+        let fresh=try await capture(app)
+        try Task.checkCancellation()
+        if let previous=plan?.frame,previous.windowID != fresh.windowID {throw Problem("前台窗口已切换，请重新说明目标。")}
+        if canReuse,let plan,let old=plan.frame,let result=plan.result,
+           old.cgRect==fresh.cgRect,old.windowTitle==fresh.windowTitle,old.points==fresh.points,
+           old.controlSummary==fresh.controlSummary,old.imageData==fresh.imageData {
+            let sameRequest=utterances.allSatisfy{Self.requestKey($0)==Self.requestKey(plan.text)}
+            let reusable:Bool
+            switch result.decision {
+            case .click(let ids,let coords,false,1,let mods,_) where mods.isEmpty && coords.isEmpty && ids.count==1 && fresh.hits.indices.contains(ids[0]):
+                let hit=fresh.hits[ids[0]]
+                let labels=fresh.hits.map(\.label)
+                let sameTarget=["btn","radio","chk"].contains(hit.role) &&
+                    ([plan.text]+utterances).allSatisfy{Self.sameButtonIntent($0,label:hit.label,labels:labels)}
+                reusable=(sameRequest || sameTarget) && SafetyGuard.riskReason(action:"click",detail:words+hit.label)==nil
+            case .hover,.scroll: reusable=sameRequest
+            default: reusable=false
+            }
+            if reusable {
+                log("终稿、控件与画面核对通过，复用视觉预判","checkmark.circle")
+                initialSnapshot=fresh
+                captionSeconds=result.seconds
+                return result.decision
+            }
+        }
+        plan?.cancel()
+        let tracker=WindowTracker()
+        tracker.start(fresh)
+        defer {tracker.stop()}
+        log("完整指令与窗口一次送入 He","paperplane")
+        let decision=try await decideDesktop(he,words:words,image:fresh.imageData,mimeType:fresh.mimeType,
+            points:fresh.points,controls:fresh.controlSummary,context:fresh.appName,audioHint:hint,alternative:alternative,
+            priorControl:priorControl(fresh,words:words))
+        try Task.checkCancellation()
+        guard earlyVision,NSWorkspace.shared.frontmostApplication?.processIdentifier==pid else {throw Problem("前台应用已切换或已关闭预判，已停止。")}
+        switch decision {
+        case .click,.type,.hover,.drag,.scroll,.hotkey,.menubar:
+            if try await tracker.changed(fresh,near:nil) {return .screen(full:false)}
+        default:break
+        }
+        initialSnapshot=fresh
+        return decision
+    }
+
+    private static func canReuseText(_ decision:Helium.Decision,preview:String,final:String,alternative:String?)->Bool {
+        if alternative==nil && comparable(preview)==comparable(final) {return true}
+        switch decision {
+        case .answer,.screen: return true
+        default: return false
+        }
+    }
+
     private struct Draft {
         let text:String
         let question:String?
@@ -288,6 +471,7 @@ final class Session:ObservableObject {
     private var draft:Draft?
     private var audioDraft:(end:Double,words:Task<String?,Never>)?
     private func resetDraft(){
+        visualDraft?.cancel();visualDraft=nil
         draft?.request.cancel();draft=nil
         audioDraft?.words.cancel();audioDraft=nil
     }
@@ -302,7 +486,13 @@ final class Session:ObservableObject {
             audioDraft=(end,Task.detached(priority:.userInitiated){try? WebSearch.recognize(pcm)})
         }
         let text=sample.free
-        guard earlyPlanning,speculativeReady,!speculativeBusy,let client=speculative,
+        if earlyPlanning,earlyVision,previewWindow != nil,!TeachCoach.shared.active,
+           sample.snr>=3.6,(sample.audible[listeningRange] ?? 0)>=sample.speechTime*0.24,
+           Self.windowRequest(text) {
+            prepareVision(sample)
+            return
+        }
+        guard visualDraft==nil,earlyPlanning,speculativeReady,!speculativeBusy,let client=speculative,
               !text.contains("[unk]"),!Self.quietInput(text),
               !Self.isNonDirectedFiller(text,hasPendingQuestion:pendingQuestion != nil),
               sample.snr>=3.2,
@@ -416,14 +606,27 @@ final class Session:ObservableObject {
         log("无缝切换热备通道，0 等待响应插话","bolt.fill")
         reconnectStandby()
     }
+    func watchInput(in app:NSRunningApplication?,fullScreen:Bool=false) {
+        activeTaskApp=app
+        activeTaskOnScreen=true
+        GlobalHotkeys.shared.setAutomating(true,app:app,fullScreen:fullScreen) { [weak self] in
+            guard let self,self.appBusy,!self.steeringPaused else {return}
+            self.pauseForSteering(reason:"你已接管 · 说「继续」恢复",userTookOver:true)
+            ActionPointer.desktop.hideImmediately()
+            self.captionSeconds=5
+            self.reply("已暂停操作。说“继续”后，我会重新查看窗口。",speak:false)
+        }
+    }
+
     @discardableResult
-    func pauseForSteering(reason:String="正在听你插话…")->Bool {
+    func pauseForSteering(reason:String="正在听你插话…",userTookOver:Bool=false)->Bool {
         guard appBusy,!steeringPaused else {return steeringPaused}
         let snapshot=PausedTask(
             originalGoal:activeGoal.isEmpty ? transcript : activeGoal,
             completed:activeProgress,
             app:activeTaskApp ?? NSWorkspace.shared.frontmostApplication,
-            wasOnScreen:activeTaskOnScreen
+            wasOnScreen:activeTaskOnScreen,
+            userTookOver:userTookOver
         )
         pausedTask=snapshot
         steeringPaused=true
@@ -439,8 +642,8 @@ final class Session:ObservableObject {
         log(reason,"hand.raised")
         return true
     }
-    func resumePausedTask(){
-        guard steeringPaused,let saved=pausedTask else {return}
+    func resumePausedTask(explicit:Bool=false){
+        guard steeringPaused,let saved=pausedTask,explicit || !saved.userTookOver else {return}
         pausedTask=nil
         steeringPaused=false
         let id=turn
@@ -532,7 +735,7 @@ final class Session:ObservableObject {
             return
         }
         if steeringPaused && Self.isResumePhrase(text) {
-            resumePausedTask()
+            resumePausedTask(explicit:true)
             return
         }
         if let targetMode=Self.detectModeCommand(text),let switcher=onSwitchMode {
@@ -585,12 +788,15 @@ final class Session:ObservableObject {
         audioHint:String?,
         alternative:String?,
         candidate:Draft?,
+        visual:VisualDraft?=nil,
         app:NSRunningApplication?,
         allowWhenMicOff:Bool,
         seededProgress:[String]=[],
         steering:Obj?=nil,
         directDecision:Helium.Decision?=nil
     ) async {
+        initialSnapshot=nil
+        defer {visual?.cancel();if turn==id {initialSnapshot=nil}}
         allowOfflineTextStream=allowWhenMicOff
         activeGoal=words
         activeProgress=seededProgress
@@ -618,9 +824,17 @@ final class Session:ObservableObject {
             if let directDecision {
                 self.log("中途纠偏 · 直接看屏执行","arrow.triangle.branch")
                 decision=directDecision
-            } else if let candidate,steering==nil,alternative==nil,candidate.question==self.pendingQuestion,
-               Self.comparable(candidate.text)==Self.comparable(words),
-               let outcome=await candidate.request.value {
+            } else if self.earlyVision,self.earlyPlanning,steering==nil,seededProgress.isEmpty,
+                      let app,app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      Self.windowRequest(words),alternative.map(Self.windowRequest) ?? true,
+                      let first=try await self.firstVisualDecision(he,app:app,words:words,alternative:alternative,hint:audioHint,plan:visual) {
+                self.activeTaskOnScreen=true
+                decision=first
+            } else if let candidate,steering==nil,candidate.question==self.pendingQuestion,
+               Self.requestKey(candidate.text)==Self.requestKey(words),
+               alternative.map({Self.requestKey($0)==Self.requestKey(words)}) ?? true,
+               let outcome=await candidate.request.value,
+               Self.canReuseText(outcome.decision,preview:candidate.text,final:words,alternative:alternative) {
                 try Task.checkCancellation()
                 guard self.turn==id else {return}
                 self.log("终稿一致，复用 He 判断","checkmark.circle")
@@ -703,6 +917,7 @@ final class Session:ObservableObject {
         }
         speaking=false
         let candidate=draft
+        let visual=visualDraft;visualDraft=nil
         let audio=audioDraft?.end==sample.lastSpeech ? audioDraft?.words:nil
         draft=nil;audioDraft=nil
         guard !Self.quietInput(sample.free) || !Self.quietInput(sample.fast) else {
@@ -730,7 +945,7 @@ final class Session:ObservableObject {
             return
         }
         if steeringPaused && (Self.isResumePhrase(sample.free) || Self.isResumePhrase(sample.fast)) {
-            resumePausedTask()
+            resumePausedTask(explicit:true)
             return
         }
 
@@ -774,7 +989,9 @@ final class Session:ObservableObject {
         pressing=Task { @MainActor [weak self] in
             let early=await audio?.value
             var revised=early
-            if early==nil || Self.comparable(early ?? "") != Self.comparable(sample.free) {
+            // audioDraft is keyed by the final voiced sample. Extra trailing silence
+            // does not require a second Whisper process for the same speech.
+            if early==nil {
                 revised=await Task.detached(priority:.userInitiated){try? WebSearch.recognize(pcm)}.value
             }
             guard let self,self.turn==id,self.micOn,!Task.isCancelled else {return}
@@ -804,7 +1021,7 @@ final class Session:ObservableObject {
             if let paused,Self.isResumePhrase(words) {
                 self.pausedTask=paused;self.steeringPaused=true
                 self.appBusy=false;self.pressing=nil
-                self.resumePausedTask()
+                self.resumePausedTask(explicit:true)
                 return
             }
             if let mode=Self.detectModeCommand(words),let switcher=self.onSwitchMode {
@@ -837,6 +1054,7 @@ final class Session:ObservableObject {
                 audioHint:hint,
                 alternative:alternative,
                 candidate:paused==nil ? candidate:nil,
+                visual:paused==nil ? visual:nil,
                 app:app,
                 allowWhenMicOff:false,
                 seededProgress:paused?.completed ?? [],

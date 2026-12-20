@@ -230,7 +230,7 @@ extension Helium {
         case screen(full: Bool)
         case cursor(Bool)
     }
-    typealias Outcome = (decision: Decision, seconds: Double?, answered: Bool)
+    typealias Outcome = (decision: Decision, seconds: Double?, answered: Bool, verified: Bool)
 
     // Accept only an answer envelope. Never expose a partial action or JSON syntax.
     static func answerPrefix(_ raw: String) -> String? {
@@ -271,6 +271,7 @@ extension Helium {
         controls: [String] = [],
         context: String? = nil,
         memory: String? = nil,
+        priorControl: Int? = nil,
         desktopContext: String? = nil,
         audioHint: String? = nil,
         lastReplyAge: Int? = nil,
@@ -299,6 +300,9 @@ extension Helium {
                         if Task.isCancelled { throw CancellationError() }
                         var request: Obj = [desktop ? "desktop" : "vision": task, "points": points]
                         if !controls.isEmpty { request["controls"] = controls }
+                        if image != nil,let priorControl,controls.indices.contains(priorControl) {
+                            request["priorControl"] = priorControl
+                        }
                         if let context, !context.isEmpty { request["context"] = context }
                         if let memory, !memory.isEmpty { request["memory"] = memory }
                         if let desktopContext, !desktopContext.isEmpty { request["desktopContext"] = desktopContext }
@@ -372,7 +376,12 @@ extension Helium {
                     }
                     let timing = try? JSONDecoder().decode(Timing.self, from: jsonData)
                     let seconds = timing.map { answer.action == "answer" && $0.seconds == 0 ? 0 : min(180, max(2, $0.seconds)) }
-                    func finish(_ decision: Decision) { continuation.resume(returning: (decision, seconds, answer.answered == true)) }
+                    struct Verification: Decodable {let verified: Bool}
+                    let verified = answer.action == "answer" && image != nil && !progress.isEmpty &&
+                        (try? JSONDecoder().decode(Verification.self, from:jsonData))?.verified == true
+                    func finish(_ decision: Decision) {
+                        continuation.resume(returning: (decision, seconds, answer.answered == true, verified))
+                    }
                     switch desktop ? answer.action : "click" {
                     case "answer":
                         guard let msg = answer.reply?.trimmingCharacters(in: .whitespacesAndNewlines),

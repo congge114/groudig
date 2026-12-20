@@ -815,23 +815,22 @@ enum VisualGrounding {
 
 // MARK: - Perceptual Frame Fingerprint & Diff Monitor
 
-/// Compact 64x64 (~4 KB) grayscale perceptual fingerprint of a captured frame.
+/// A small sRGB grid retains color changes even when brightness stays constant.
 struct FrameFingerprint: Sendable, Equatable {
-    static let gridSize = 64
+    static let gridSize = 128
     static let pixelCount = gridSize * gridSize
 
-    /// Row-major top-to-bottom 8-bit luminance values (`count == 4096`).
-    let luma: [UInt8]
+    /// Top-left origin, four bytes per pixel. Skip alpha in comparisons.
+    let rgba: [UInt8]
     let timestamp: Double
     let sourceWidth: Int
     let sourceHeight: Int
 
-    /// Downsamples a `CGImage` into a 64x64 8-bit grayscale buffer via CoreGraphics.
     init?(image: CGImage, timestamp: Double = now()) {
         guard image.width > 0, image.height > 0 else { return nil }
         let size = Self.gridSize
-        var buffer = [UInt8](repeating: 0, count: Self.pixelCount)
-        let graySpace = CGColorSpaceCreateDeviceGray()
+        var buffer = [UInt8](repeating: 0, count: Self.pixelCount * 4)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else {return nil}
         let ok: Bool = buffer.withUnsafeMutableBytes { rawBuf in
             guard let base = rawBuf.baseAddress,
                   let ctx = CGContext(
@@ -839,9 +838,9 @@ struct FrameFingerprint: Sendable, Equatable {
                       width: size,
                       height: size,
                       bitsPerComponent: 8,
-                      bytesPerRow: size,
-                      space: graySpace,
-                      bitmapInfo: CGImageAlphaInfo.none.rawValue
+                      bytesPerRow: size * 4,
+                      space: space,
+                      bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
                   ) else {
                 return false
             }
@@ -850,7 +849,7 @@ struct FrameFingerprint: Sendable, Equatable {
             return true
         }
         guard ok else { return nil }
-        self.luma = buffer
+        self.rgba = buffer
         self.timestamp = timestamp
         self.sourceWidth = image.width
         self.sourceHeight = image.height
@@ -870,16 +869,16 @@ struct FrameSettleResult: Sendable {
 
 /// Fast perceptual frame-change detector and UI settle waiter.
 enum FrameMonitor {
-    /// Minimum per-pixel luminance delta (out of 255) counted as a changed pixel,
+    /// Minimum per-channel delta (out of 255) counted as a changed pixel,
     /// filtering out subpixel antialiasing and minor compression jitter.
     private static let pixelChangeThreshold = 12
 
-    /// Creates a 64x64 grayscale fingerprint from `image`.
+    /// Creates a color fingerprint from `image`.
     static func fingerprint(of image: CGImage) -> FrameFingerprint? {
         FrameFingerprint(image: image)
     }
 
-    /// Computes a `0.0...1.0` perceptual difference score combining mean absolute luminance delta
+    /// Computes a `0.0...1.0` perceptual difference score combining mean absolute channel delta
     /// and changed-pixel ratio across the full frame.
     static func diffScore(from before: FrameFingerprint, to after: FrameFingerprint) -> Double {
         let size = FrameFingerprint.gridSize
@@ -926,8 +925,8 @@ enum FrameMonitor {
         if let focusRect, regionDiffScore(from: before, to: after, normRect: focusRect) >= 0.045 {
             return true
         }
-        // Detect crisp localized updates (checkbox toggle, small popover, typed word) via 4x4 tile peak.
-        return maxTileDiffScore(from: before, to: after) >= 0.075
+        // Detect crisp localized updates (checkbox toggle, small popover, typed word) via local tiles.
+        return changedRegion(from: before, to: after) != nil
     }
 
     /// Produces a concise human/model-readable Chinese summary of the screen transition.
@@ -940,9 +939,12 @@ enum FrameMonitor {
         if global >= 0.10 {
             return "界面已明显变化"
         }
-        let peakTile = maxTileDiffScore(from: before, to: after)
+        let region = changedRegion(from: before, to: after)
         let focus = focusRect.map { regionDiffScore(from: before, to: after, normRect: $0) } ?? 0.0
-        if global >= 0.014 || peakTile >= 0.075 || focus >= 0.045 {
+        if let region {
+            return "局部已更新，范围 [\(Int(region.minX)),\(Int(region.minY)),\(Int(region.maxX)),\(Int(region.maxY))]"
+        }
+        if global >= 0.014 || focus >= 0.045 {
             return "局部已更新"
         }
         return "画面几乎无变化"
@@ -950,7 +952,7 @@ enum FrameMonitor {
 
     /// Polls `capture` until consecutive frames settle below `settleThreshold` or `maxWait` elapses.
     /// Useful after clicks, form submissions, or page navigations to avoid capturing mid-animation frames.
-    static func waitUntilSettled(
+    @MainActor static func waitUntilSettled(
         initial: FrameFingerprint? = nil,
         minWait: TimeInterval = 0.18,
         maxWait: TimeInterval = 2.4,
@@ -958,7 +960,7 @@ enum FrameMonitor {
         settleThreshold: Double = 0.008,
         stableSamplesRequired: Int = 2,
         focusRect: CGRect? = nil,
-        capture: @escaping @Sendable () async throws -> CGImage?
+        capture: @MainActor () async throws -> CGImage?
     ) async throws -> FrameSettleResult {
         let start = now()
         if minWait > 0 {
@@ -982,7 +984,8 @@ enum FrameMonitor {
                 }
                 if let prev = previous {
                     let stepDiff = diffScore(from: prev, to: fp)
-                    if stepDiff <= settleThreshold {
+                    let local = focusRect.map {regionDiffScore(from: prev, to: fp, normRect: $0)} ?? 0
+                    if stepDiff <= settleThreshold && local < 0.045 && changedRegion(from: prev, to: fp) == nil {
                         stableCount += 1
                     } else {
                         stableCount = 0
@@ -1076,21 +1079,20 @@ enum FrameMonitor {
         )
     }
 
-    private static func maxTileDiffScore(from before: FrameFingerprint, to after: FrameFingerprint) -> Double {
+    /// Changed tiles in the same 0...1000 coordinate space used by He.
+    static func changedRegion(from before: FrameFingerprint, to after: FrameFingerprint) -> CGRect? {
         let size = FrameFingerprint.gridSize
-        let tile = 16 // 4x4 grid of 16x16 tiles
-        var peak = 0.0
-        var y = 0
-        while y < size {
-            var x = 0
-            while x < size {
-                let s = gridDiffScore(from: before, to: after, x0: x, y0: y, x1: x + tile, y1: y + tile)
-                if s > peak { peak = s }
-                x += tile
+        let tile = 8
+        var area = CGRect.null
+        for y in stride(from: 0, to: size, by: tile) {
+            for x in stride(from: 0, to: size, by: tile) {
+                if gridDiffScore(from: before, to: after, x0: x, y0: y, x1: x+tile, y1: y+tile) >= 0.075 {
+                    area = area.union(CGRect(x: x, y: y, width: tile, height: tile))
+                }
             }
-            y += tile
         }
-        return peak
+        let scale = 1000.0 / CGFloat(size)
+        return area.isNull ? nil : area.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
     }
 
     private static func gridDiffScore(
@@ -1102,14 +1104,14 @@ enum FrameMonitor {
         y1: Int
     ) -> Double {
         let size = FrameFingerprint.gridSize
-        guard before.luma.count == FrameFingerprint.pixelCount,
-              after.luma.count == FrameFingerprint.pixelCount,
+        guard before.rgba.count == FrameFingerprint.pixelCount * 4,
+              after.rgba.count == FrameFingerprint.pixelCount * 4,
               x1 > x0, y1 > y0 else {
             return 0.0
         }
 
-        let a = before.luma
-        let b = after.luma
+        let a = before.rgba
+        let b = after.rgba
         var sumAbsDiff = 0
         var changedCount = 0
         let total = (x1 - x0) * (y1 - y0)
@@ -1117,8 +1119,10 @@ enum FrameMonitor {
         for row in y0..<y1 {
             let rowOffset = row * size
             for col in x0..<x1 {
-                let idx = rowOffset + col
-                let delta = abs(Int(a[idx]) - Int(b[idx]))
+                let idx = (rowOffset + col) * 4
+                let delta = max(abs(Int(a[idx]) - Int(b[idx])),
+                                abs(Int(a[idx+1]) - Int(b[idx+1])),
+                                abs(Int(a[idx+2]) - Int(b[idx+2])))
                 sumAbsDiff += delta
                 if delta >= pixelChangeThreshold {
                     changedCount += 1
