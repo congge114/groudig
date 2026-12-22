@@ -7,10 +7,18 @@ import CryptoKit
 @MainActor
 final class InterfaceMemory: ObservableObject {
     static let shared = InterfaceMemory()
+    static let jitMinUses = 2
     private static let preference = "GroudigLearnInterfaces"
     private static let limit = 100
     private static let lifetime: TimeInterval = 90 * 86400
     private static let roles: Set<String> = ["btn","radio","chk","link","tab","pop","menu","item","fold"]
+    private static let jitDisallowedPattern = #"不|别|取消|如果|但是|然后|再|而是|先|暂停|撤销|除了|并且|或者|也许|等一下|输入|填入|键入|写|发送|发给|提交|删除|付款|转账|下单|确认|同意|允许|授权|退出|关闭|重置|清除|密码|验证码|\b(send|submit|delete|pay|confirm|cancel|stop|type|password)\b"#
+
+    struct DistilledClick: Equatable, Sendable {
+        let controlID: Int
+        let uses: Int
+        let bundle: String
+    }
 
     struct Step: Codable, Equatable {
         let page: String
@@ -125,6 +133,70 @@ final class InterfaceMemory: ObservableObject {
         let key=Session.requestKey(words)
         guard !key.isEmpty,SafetyGuard.riskReason(action:"click",detail:words)==nil else {return nil}
         return digest("goal\0"+key)
+    }
+
+    static func isJITEligiblePhrase(_ words: String) -> Bool {
+        let trimmed = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.lowercased().contains("[unk]"),
+              SafetyGuard.riskReason(action: "click", detail: words) == nil else {
+            return false
+        }
+        return trimmed.range(of: jitDisallowedPattern, options: [.regularExpression, .caseInsensitive]) == nil
+    }
+
+    func distilledClick(for page: Page?, words: String, alternative: String? = nil) -> DistilledClick? {
+        guard enabled, let page, Self.isJITEligiblePhrase(words) else { return nil }
+        if let alt = alternative, !alt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard Self.isJITEligiblePhrase(alt),
+                  Session.requestKey(alt) == Session.requestKey(words) else {
+                return nil
+            }
+        }
+        guard let goal = goalKey(words) else { return nil }
+        let matches = routes.filter { route in
+            route.bundle == page.bundle
+                && route.goal == goal
+                && Self.fresh(route)
+                && route.steps.count == 1
+                && route.steps[0].page == page.signature
+        }
+        let targets = Set(matches.map { $0.steps[0].target })
+        guard targets.count == 1,
+              let key = targets.first,
+              let maxUses = matches.map(\.uses).max(),
+              maxUses >= Self.jitMinUses else {
+            return nil
+        }
+        let matchingIDs = page.keys.filter { $0.value == key }.map(\.key)
+        guard matchingIDs.count == 1,
+              let id = matchingIDs.first,
+              page.step(id) != nil else {
+            return nil
+        }
+        return DistilledClick(controlID: id, uses: maxUses, bundle: page.bundle)
+    }
+
+    func recordJITOutcome(page: Page?, words: String, controlID: Int, succeeded: Bool) {
+        guard let page, let step = page.step(controlID), let goal = goalKey(words) else { return }
+        let expectedSteps = [step]
+        if succeeded {
+            guard enabled else { return }
+            guard let idx = routes.firstIndex(where: {
+                $0.bundle == page.bundle && $0.goal == goal && $0.steps == expectedSteps
+            }) else { return }
+            routes[idx].uses += 1
+            routes[idx].updated = Date()
+            persist()
+        } else {
+            let before = routes.count
+            routes.removeAll {
+                $0.bundle == page.bundle && $0.goal == goal && $0.steps == expectedSteps
+            }
+            guard routes.count != before else { return }
+            generation += 1
+            persist()
+        }
     }
 
     func suggestion(for page:Page?, words:String, after prefix:[Step]) -> Int? {

@@ -1416,7 +1416,10 @@ enum FrameMonitor {
                 latest = fp
 
                 let elapsed = now() - start
-                if stableCount >= neededStable {
+                let fastReflexChanged = neededStable == 1 &&
+                    baseline != nil &&
+                    isMeaningfulChange(from: baseline!, to: fp, focusRect: focusRect)
+                if stableCount >= neededStable || fastReflexChanged {
                     return makeSettleResult(
                         baseline: baseline,
                         latest: latest,

@@ -974,6 +974,7 @@ final class GlobalHotkeys {
         guard cg?.getIntegerValueField(.eventSourceUserData) != Self.syntheticTag,
               cg?.getIntegerValueField(.eventSourceUnixProcessID) != Int64(getpid()) else {return}
         if event.type == .keyDown, handleKey(event,isLocal:false) {return}
+        if event.type == .scrollWheel && !event.momentumPhase.isEmpty {return}
         guard let onTakeover, event.type != .mouseMoved else {return}
         var pid = pid_t(truncatingIfNeeded: cg?.getIntegerValueField(.eventTargetUnixProcessID) ?? 0)
         if pid <= 0 && event.type != .keyDown, let point = cg?.location {

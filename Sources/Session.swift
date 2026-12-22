@@ -8,6 +8,7 @@ struct Entry:Identifiable {
     let id=UUID()
     let label:String, time:String, icon:String
 }
+struct JITDeoptError: Error {}
 @MainActor
 final class Session:ObservableObject {
     @Published var route=Route.he {didSet {syncWatch()}}
@@ -1458,6 +1459,23 @@ final class Session:ObservableObject {
         let clean=comparable(text)
         return ["停","停止","停下","停下来","别动","别点了","算了","取消","不用了","中止","stop"].contains(clean)
     }
+    static func shouldPauseForVoiceInterrupt(
+        text:String,
+        snr:Double,
+        speechTime:Double,
+        audibleTime:Double
+    )->Bool {
+        let clean=comparable(text)
+        guard !clean.isEmpty,!text.contains("[unk]"),!quietInput(clean) else {return false}
+        if isStopPhrase(clean) {
+            return snr>=4.2 && speechTime>=0.14 && audibleTime>=0.08
+        }
+        guard !isNonDirectedFiller(clean,hasPendingQuestion:false) else {return false}
+        return clean.count>=3
+            && snr>=5.2
+            && speechTime>=0.28
+            && audibleTime>=max(0.18,speechTime*0.35)
+    }
     private static func isResumePhrase(_ text:String)->Bool {
         let clean=comparable(text)
         return ["继续","接着做","接着来","你继续","继续吧","没事继续","没事你继续","好的继续","恢复","resume","continue"].contains(clean)
@@ -1914,6 +1932,104 @@ final class Session:ObservableObject {
                 return
             }
 
+            if canRunInstant,
+               let instantAction=self.instantDesktopAction,
+               let app,!app.isTerminated,app.processIdentifier != getpid(),
+               InterfaceMemory.shared.enabled,
+               !InterfaceMemory.shared.routes.isEmpty,
+               InterfaceMemory.isJITEligiblePhrase(words),
+               PrivacyShield.shared.blockReason(app:app,windowTitle:Self.activeWindowTitle(for:app)) == nil {
+                var jitSnap:DesktopSnapshot?=nil
+                if let frame=visual?.frame,
+                   frame.app?.processIdentifier == app.processIdentifier,
+                   !frame.isFullScreen,
+                   PrivacyShield.shared.blockReason(app:frame.app ?? app,windowTitle:frame.windowTitle) == nil {
+                    jitSnap=frame
+                } else if let capture=self.previewWindow {
+                    do {
+                        let captured=try await capture(app)
+                        try Task.checkCancellation()
+                        guard self.turn==id else {return}
+                        if PrivacyShield.shared.blockReason(app:captured.app ?? app,windowTitle:captured.windowTitle) == nil,
+                           !captured.isFullScreen {
+                            jitSnap=captured
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        let msg=error.localizedDescription
+                        if msg.contains("隐私保护") || msg.contains("密码") || msg.contains("安全") {
+                            WindowFrameCache.shared.invalidate(reason:"privacy")
+                            throw error
+                        }
+                        jitSnap=nil
+                    }
+                }
+                if let snap=jitSnap,
+                   let page=InterfaceMemory.shared.page(snap),
+                   let jit=InterfaceMemory.shared.distilledClick(for:page,words:words,alternative:alternative),
+                   snap.hits.indices.contains(jit.controlID),
+                   SafetyGuard.riskReason(action:"click",detail:snap.hits[jit.controlID].label) == nil {
+                    let hit=snap.hits[jit.controlID]
+                    let jitAt=now()
+                    if let visual {withdrawPreview(visual);visual.cancel()}
+                    candidate?.request.cancel()
+                    self.initialSnapshot=snap
+                    self.activeTaskOnScreen=true
+                    self.instantSingleShot=true
+                    self.log("JIT 记忆直达 · \(hit.label)（已核验 \(jit.uses) 次）","bolt.circle.fill")
+                    self.stageActionClock(
+                        turn:number,
+                        command:words,
+                        source:.instant,
+                        earlyRequests:0,
+                        resends:0,
+                        frameAt:jitAt,
+                        requestAt:nil,
+                        decisionDoneAt:now()
+                    )
+                    if var clock=self.pendingActionClock {
+                        clock.markDispatched()
+                        self.pendingActionClock=clock
+                    }
+                    do {
+                        let jitDecision=Helium.Decision.click(
+                            ids:[jit.controlID],
+                            coords:[],
+                            right:false,
+                            clickCount:1,
+                            modifiers:[],
+                            label:hit.label
+                        )
+                        let result=try await instantAction(app,words,jitDecision)
+                        if var clock=self.pendingActionClock {
+                            clock.markAppResponse()
+                            self.pendingActionClock=clock
+                        }
+                        guard self.turn==id,!Task.isCancelled else {return}
+                        if result != "未执行" {
+                            InterfaceMemory.shared.recordJITOutcome(page:page,words:words,controlID:jit.controlID,succeeded:true)
+                        }
+                        self.status=result
+                        if result != "未执行" {self.reply(result)}
+                        self.log(result,"sparkles")
+                        if var clock=self.pendingActionClock {
+                            self.pendingActionClock=nil
+                            clock.markFeedback()
+                            self.lastActionClock=clock
+                            ActionClockLog.shared.record(clock)
+                        }
+                        return
+                    } catch is JITDeoptError {
+                        InterfaceMemory.shared.recordJITOutcome(page:page,words:words,controlID:jit.controlID,succeeded:false)
+                        self.instantSingleShot=false
+                        self.pendingActionClock=nil
+                        self.initialSnapshot=snap
+                        self.log("JIT 未确认生效，已自动降级交给 He","arrow.triangle.branch")
+                    }
+                }
+            }
+
             while self.connecting {try await Task.sleep(nanoseconds:80_000_000)}
             guard let he=self.link,self.heReady else {throw Problem("He 未连接，请打开设置重连")}
             // A partial transcript may already have a privacy-checked window.
@@ -2026,12 +2142,21 @@ final class Session:ObservableObject {
             plan.result=nil
         }
         if appBusy,shortTurn==sentenceCount,!sample.finished,sample.began != nil,
-           sample.closeEnough(listeningRange),sample.snr>=3.6 {
+           sample.closeEnough(listeningRange),
+           Self.shouldPauseForVoiceInterrupt(
+               text:sample.free,
+               snr:sample.snr,
+               speechTime:sample.speechTime,
+               audibleTime:sample.audible[listeningRange] ?? 0
+           ) {
             shortTurn=nil
             pauseForSteering(reason:"正在听你插话…")
         }
         guard !sample.cancelled,sample.began != nil,sample.closeEnough(listeningRange) else {
-            if sample.finished {resetDraft();speaking=false}
+            if sample.finished {
+                resetDraft();speaking=false
+                if steeringPaused {resumePausedTask()}
+            }
             return
         }
         if !sample.finished {
@@ -2040,8 +2165,12 @@ final class Session:ObservableObject {
                 speaking=true
                 // True Skydive barge-in: freeze active multi-step task the moment the user begins speaking clearly.
                 if appBusy && !steeringPaused {
-                    let clean=Self.comparable(sample.free)
-                    if clean.count>=2 && sample.snr>=2.8 && !Self.isNonDirectedFiller(clean,hasPendingQuestion:false) {
+                    if Self.shouldPauseForVoiceInterrupt(
+                        text:sample.free,
+                        snr:sample.snr,
+                        speechTime:sample.speechTime,
+                        audibleTime:sample.audible[listeningRange] ?? 0
+                    ) {
                         pauseForSteering(reason:"正在听你插话…")
                     }
                 } else if !appBusy && !steeringPaused {

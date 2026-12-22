@@ -479,16 +479,27 @@ final class VoiceStrip:NSPanel {
         tracker:WindowTracker,
         focusRect:CGRect?=nil,
         minWait:Double,
-        maxWait:Double=1.4
+        maxWait:Double=1.4,
+        reflex:AXReflexWaiter?=nil
     ) async throws ->(transition:String,changed:Bool,stable:Bool) {
-        guard let frame, let before=FrameMonitor.fingerprint(of:frame.cgImage) else {return ("",true,false)}
+        guard let frame, let before=FrameMonitor.fingerprint(of:frame.cgImage) else {
+            reflex?.stop()
+            return ("",true,false)
+        }
+        var signalElapsed:Double?=nil
+        if let reflex {
+            signalElapsed=await reflex.waitForSignal(timeout:min(minWait,0.12))
+            reflex.stop()
+        }
+        let effectiveMinWait=AXReflexPolicy.resolvedMinWait(signalElapsed:signalElapsed,fallbackMinWait:minWait)
+        let effectiveStable=AXReflexPolicy.resolvedStableSamples(signalFired:signalElapsed != nil,defaultSamples:2)
         let settled=try await FrameMonitor.waitUntilSettled(
             initial:before,
-            minWait:min(minWait,0.12),
+            minWait:effectiveMinWait,
             maxWait:maxWait,
             pollInterval:0.10,
             settleThreshold:0.008,
-            stableSamplesRequired:2,
+            stableSamplesRequired:effectiveStable,
             focusRect:focusRect
         ) {
             if let reason=self.privacyBlockReason(for:frame.app) {throw Problem(reason)}
@@ -683,6 +694,77 @@ final class VoiceStrip:NSPanel {
             }
         }
         switch decision {
+        case .click(let ids,_,_,_,_,let customLabel) where ids.count == 1:
+            guard let snap=snapshot else {throw JITDeoptError()}
+            let id=ids[0]
+            guard snap.hits.indices.contains(id) else {throw JITDeoptError()}
+            let hit=snap.hits[id]
+            let label=customLabel ?? hit.label
+            let risk=SafetyGuard.riskReason(action:"click",detail:hit.label)
+            guard risk == nil else {throw JITDeoptError()}
+            guard confirmAction(title:"在\(snap.appName.isEmpty ? "当前界面" : snap.appName)中点击？",detail:label,reason:risk) else {return "未执行"}
+            ScreenAnnotator.shared.clearAnnotations()
+            let haloRect=targetCocoaRect(for:decision,snap:snap,zoom:nil) ?? {
+                let pt=DesktopEngine.cocoaPoint(fromCG:hit.cgCenter)
+                return CGRect(x:pt.x-28,y:pt.y-20,width:56,height:40)
+            }()
+            ActionPointer.desktop.flashTarget(haloRect,tone:.targeting)
+            let focusRect:CGRect? = snap.points.indices.contains(id) && snap.points[id].count >= 3
+                ? CGRect(x:max(0,snap.points[id][1]-60),y:max(0,snap.points[id][2]-60),width:120,height:120)
+                : nil
+            let reflex=AXReflexWaiter()
+            reflex.start(pid:targetApp.processIdentifier)
+            defer {reflex.stop()}
+            session.showTask("正在点击 "+label)
+            do {
+                try await DesktopEngine.shared.performClick(
+                    at:hit.cgCenter,
+                    app:currentApp,
+                    hit:hit,
+                    windowID:snap.windowID,
+                    button:.left,
+                    clickCount:1,
+                    modifiers:[],
+                    label:label,
+                    stripFrame:frame
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if let blocked=privacyBlockReason(for:currentApp) {
+                    throw Problem(blocked)
+                }
+                let msg=error.localizedDescription
+                if msg.contains("隐私保护") || msg.contains("密码") || msg.contains("安全") {
+                    throw error
+                }
+                throw JITDeoptError()
+            }
+            let (_,changed,_)=try await captureTransition(
+                frame:snap,
+                tracker:tracker,
+                focusRect:focusRect,
+                minWait:0.09,
+                maxWait:0.55,
+                reflex:reflex
+            )
+            guard changed || reflex.didFire else {throw JITDeoptError()}
+            ActionPointer.desktop.flashTarget(haloRect,tone:.success)
+            let undoHint:UndoKind = {
+                let lower=label.lowercased()
+                if lower.contains("新建标签") || lower.contains("new tab") {return .closeTab}
+                if DesktopEngine.isWebOrElectronApp(currentApp) && hit.role == "link" {return .backNavigation}
+                return .hotkey("cmd+z")
+            }()
+            ActionJournal.shared.record(
+                appName:snap.appName,
+                bundleID:(currentApp ?? snap.app)?.bundleIdentifier,
+                actionType:"click",
+                summary:"点击 "+label,
+                undoHint:undoHint
+            )
+            session.showTask("已点击 "+label,brief:true)
+            return "已点击「\(label)」。"
         case .hotkey(let keys,let customLabel):
             let desc=customLabel ?? keys
             let risk=SafetyGuard.riskReason(action:"hotkey",detail:keys)
@@ -882,6 +964,18 @@ final class VoiceStrip:NSPanel {
                 }
                 let targetLabel=wantFull ? "整个桌面" : (currentApp?.localizedName ?? "当前窗口")
                 session.showTask("正在查看 "+targetLabel)
+                if !wantFull,
+                   let target=currentApp,
+                   target.processIdentifier != getpid(),
+                   privacyBlockReason(for:target)==nil {
+                    if stepsTaken == 0 && snapshot == nil,
+                       let matchedTitle = await DesktopEngine.shared.focusWindow(for:target,matchingQuery:words,appURL:target.bundleURL) {
+                        session.log("已直接切到匹配窗口：\(matchedTitle)","macwindow")
+                    } else if !DesktopEngine.shared.hasOnScreenWindow(for:target) {
+                        _ = await DesktopEngine.shared.revealWindowIfNeeded(for:target,appURL:target.bundleURL)
+                    }
+                    try Task.checkCancellation()
+                }
                 // The first voice preview uses the smaller single-window capture.
                 // Keep the same pixel grid when validating a forecast from that frame.
                 let checkPreview = !wantFull && session.nextStepPlan?.advanced==true &&
@@ -898,6 +992,10 @@ final class VoiceStrip:NSPanel {
                 tracker.start(captured)
                 checkForChanges=true
                 var ctx="目标应用：\(captured.appName)\(captured.windowTitle.isEmpty ? "" : "（\(captured.windowTitle)）")；模式：\(captured.isFullScreen ? "全屏" : "单窗口")；已打开应用：\(captured.visibleApps.joined(separator:"、"))"
+                if let winApp = captured.app ?? currentApp,
+                   let otherWinSummary = DesktopEngine.shared.appWindowsPromptSummary(for:winApp,currentTitle:captured.windowTitle) {
+                    ctx+="。"+otherWinSummary
+                }
                 if let modeHint=session.executionMode.promptHint {
                     ctx+="。"+modeHint
                 }
@@ -1213,7 +1311,17 @@ final class VoiceStrip:NSPanel {
                 session.log(step,"app.badge.checkmark")
                 if followUp && stepsTaken < maxSteps {
                     stepsTaken+=1
-                    try await Task.sleep(nanoseconds:420_000_000)
+                    let matchedTitle = await DesktopEngine.shared.focusWindow(for:openedApp,matchingQuery:words,appURL:targetURL)
+                    if let matchedTitle {
+                        session.log("已直接切到匹配窗口：\(matchedTitle)","macwindow")
+                        try await Task.sleep(nanoseconds:180_000_000)
+                    } else {
+                        let alreadyVisible=DesktopEngine.shared.hasOnScreenWindow(for:openedApp)
+                        if !alreadyVisible {
+                            _ = await DesktopEngine.shared.revealWindowIfNeeded(for:openedApp,appURL:targetURL)
+                        }
+                        try await Task.sleep(nanoseconds:alreadyVisible ? 180_000_000 : 220_000_000)
+                    }
                     decision = .screen(full:false)
                     continue
                 }
@@ -1269,6 +1377,9 @@ final class VoiceStrip:NSPanel {
                 }
                 var clicked=[String]()
                 var clickRecovered=false
+                let clickReflex=AXReflexWaiter()
+                if let pid=(currentApp ?? snap.app)?.processIdentifier {clickReflex.start(pid:pid)}
+                defer {clickReflex.stop()}
                 for (index,target) in targets.enumerated() {
                     if index>0,try await tracker.changed(snap,near:nil) {
                         session.log("点击后界面已变化，重新定位剩余目标","viewfinder")
@@ -1288,6 +1399,7 @@ final class VoiceStrip:NSPanel {
                             stripFrame:frame
                         )
                     } catch {
+                        clickReflex.stop()
                         if let exhausted=try handleActuatorError(error,method:clickMethod,signature:sig,summary:summary) {
                             return exhausted
                         }
@@ -1303,7 +1415,8 @@ final class VoiceStrip:NSPanel {
                     tracker:tracker,
                     focusRect:focusRect,
                     minWait:pointer.speed.settleDelay,
-                    maxWait:1.4
+                    maxWait:1.4,
+                    reflex:clickReflex
                 )
                 if transition.changed {
                     fallback.recordProgress()
@@ -1462,6 +1575,9 @@ final class VoiceStrip:NSPanel {
                     ActionPointer.desktop.flashTarget(typeHaloRect,tone:.targeting)
                 }
                 session.showTask("正在输入…")
+                let typeReflex=AXReflexWaiter()
+                if let pid=(currentApp ?? snapshot?.app)?.processIdentifier {typeReflex.start(pid:pid)}
+                defer {typeReflex.stop()}
                 do {
                     try await DesktopEngine.shared.performType(
                         text:text,
@@ -1475,6 +1591,7 @@ final class VoiceStrip:NSPanel {
                         requireEmptyFocus:usingForecast
                     )
                 } catch {
+                    typeReflex.stop()
                     if let exhausted=try handleActuatorError(error,method:.type,signature:typeSig,summary:desc) {
                         return exhausted
                     }
@@ -1484,7 +1601,8 @@ final class VoiceStrip:NSPanel {
                     frame:snapshot,
                     tracker:tracker,
                     minWait:0.28,
-                    maxWait:1.2
+                    maxWait:1.2,
+                    reflex:typeReflex
                 )
                 if transition.changed {
                     fallback.recordProgress()
@@ -1524,9 +1642,13 @@ final class VoiceStrip:NSPanel {
                 guard confirmAction(title:"按下快捷键 \(keys)？",detail:desc,reason:risk) else {return "未执行"}
                 ScreenAnnotator.shared.clearAnnotations()
                 session.showTask("快捷键 "+desc)
+                let hotkeyReflex=AXReflexWaiter()
+                if let pid=(currentApp ?? snapshot?.app)?.processIdentifier {hotkeyReflex.start(pid:pid)}
+                defer {hotkeyReflex.stop()}
                 do {
                     try await DesktopEngine.shared.performHotkey(keys,app:currentApp,windowID:snapshot?.windowID)
                 } catch {
+                    hotkeyReflex.stop()
                     if let exhausted=try handleActuatorError(error,method:.hotkey,signature:hotkeySig,summary:desc) {
                         return exhausted
                     }
@@ -1536,7 +1658,8 @@ final class VoiceStrip:NSPanel {
                     frame:snapshot,
                     tracker:tracker,
                     minWait:0.24,
-                    maxWait:1.2
+                    maxWait:1.2,
+                    reflex:hotkeyReflex
                 )
                 if transition.changed {
                     fallback.recordProgress()
@@ -1579,10 +1702,14 @@ final class VoiceStrip:NSPanel {
                 guard confirmAction(title:"执行菜单命令？",detail:joined,reason:risk) else {return "未执行"}
                 ScreenAnnotator.shared.clearAnnotations()
                 session.showTask("菜单 · "+(path.last ?? joined))
+                let menuReflex=AXReflexWaiter()
+                if let pid=(currentApp ?? snapshot?.app)?.processIdentifier {menuReflex.start(pid:pid)}
+                defer {menuReflex.stop()}
                 let executed:String
                 do {
                     executed=try await DesktopEngine.shared.performMenuBar(app:currentApp,path:path)
                 } catch {
+                    menuReflex.stop()
                     if let exhausted=try handleActuatorError(error,method:.menubar,signature:menuSig,summary:joined) {
                         return exhausted
                     }
@@ -1592,7 +1719,8 @@ final class VoiceStrip:NSPanel {
                     frame:snapshot,
                     tracker:tracker,
                     minWait:0.26,
-                    maxWait:1.3
+                    maxWait:1.3,
+                    reflex:menuReflex
                 )
                 if transition.changed {
                     fallback.recordProgress()
@@ -1644,9 +1772,13 @@ final class VoiceStrip:NSPanel {
                 if dupScroll.intercepted {continue}
                 ScreenAnnotator.shared.clearAnnotations()
                 session.showTask("正在滚动页面")
+                let scrollReflex=AXReflexWaiter()
+                if let pid=(currentApp ?? snap.app)?.processIdentifier {scrollReflex.start(pid:pid)}
+                defer {scrollReflex.stop()}
                 do {
                     try await DesktopEngine.shared.performScroll(at:pt,app:currentApp,windowID:snap.windowID,direction:direction,amount:amount,stripFrame:frame)
                 } catch {
+                    scrollReflex.stop()
                     if let exhausted=try handleActuatorError(error,method:.scroll,signature:scrollSig,summary:scrollSummary) {
                         return exhausted
                     }
@@ -1656,7 +1788,8 @@ final class VoiceStrip:NSPanel {
                     frame:snapshot,
                     tracker:tracker,
                     minWait:0.22,
-                    maxWait:1.0
+                    maxWait:1.0,
+                    reflex:scrollReflex
                 )
                 if transition.changed {
                     fallback.recordProgress()

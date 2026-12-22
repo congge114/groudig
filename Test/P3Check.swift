@@ -1503,6 +1503,181 @@ enum P3Check {
         check(arrowItem.shape == "arrow" && !arrowItem.circle && arrowItem.fromPoint == CGPoint(x: 40, y: 40),
               "ScreenAnnotationItem preserves shape and explicit points")
 
+        // 19. JIT Action Distillation (InterfaceMemory) & AXObserver Neural Reflex (AXReflex + FrameMonitor fast-exit).
+        // 19.1 InterfaceMemory.isJITEligiblePhrase
+        for jitAllow in ["点击导出", "打开边栏", "点一下设置"] {
+            check(InterfaceMemory.isJITEligiblePhrase(jitAllow), "isJITEligiblePhrase accepts \(jitAllow)")
+        }
+        for jitBlock in ["", "点击[unk]", "不要点击导出", "点击导出然后关闭", "输入你好", "点击发送", "点击删除", "submit form"] {
+            check(!InterfaceMemory.isJITEligiblePhrase(jitBlock), "isJITEligiblePhrase rejects \(jitBlock)")
+        }
+
+        // 19.2 Isolated InterfaceMemory JIT distillation & deoptimization
+        let jitTempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("groudig-p3-jit-\(UUID().uuidString)", isDirectory: true)
+        let jitFile = jitTempDir.appendingPathComponent("routes.json")
+        let jitSuiteName = "groudig.p3.jit.\(UUID().uuidString)"
+        let jitDefaults = UserDefaults(suiteName: jitSuiteName)!
+        defer {
+            try? FileManager.default.removeItem(at: jitTempDir)
+            jitDefaults.removePersistentDomain(forName: jitSuiteName)
+        }
+        let jitMemory = InterfaceMemory(file: jitFile, defaults: jitDefaults)
+        let jitBundle = "com.example.jitdemo"
+        let jitPage = jitMemory.page(
+            bundle: jitBundle,
+            version: "1.0",
+            window: 77,
+            controls: [("btn", "导出"), ("btn", "设置"), ("btn", "边栏")]
+        )!
+        let jitResultPage = jitMemory.page(
+            bundle: jitBundle,
+            version: "1.0",
+            window: 77,
+            controls: [("btn", "导出完成"), ("btn", "设置"), ("btn", "边栏")]
+        )!
+
+        var trial1 = InterfaceMemory.Trial(generation: jitMemory.generation)
+        trial1.add(page: jitPage, id: 0, changed: true, journalID: UUID())
+        check(jitMemory.finish(trial1, words: "点击导出", result: jitResultPage, verified: true),
+              "JIT first verified single-step finish succeeds")
+        check(jitMemory.distilledClick(for: jitPage, words: "点击导出") == nil,
+              "distilledClick returns nil when uses == 1 < jitMinUses")
+
+        var trial2 = InterfaceMemory.Trial(generation: jitMemory.generation)
+        trial2.add(page: jitPage, id: 0, changed: true, journalID: UUID())
+        check(jitMemory.finish(trial2, words: "点击导出", result: jitResultPage, verified: true),
+              "JIT second verified single-step finish bumps uses to 2")
+        let distilled = jitMemory.distilledClick(for: jitPage, words: "点击导出")
+        check(distilled == InterfaceMemory.DistilledClick(controlID: 0, uses: 2, bundle: jitBundle),
+              "distilledClick returns DistilledClick(controlID: 0, uses: 2) on 2nd verified run")
+        check(jitMemory.distilledClick(for: jitPage, words: "点击导出", alternative: "点击其他") == nil,
+              "distilledClick rejects conflicting alternative transcript")
+        check(jitMemory.distilledClick(for: jitPage, words: "点击导出", alternative: "请点击导出") == distilled,
+              "distilledClick accepts equivalent alternative transcript")
+
+        let changedPage = jitMemory.page(
+            bundle: jitBundle,
+            version: "1.0",
+            window: 77,
+            controls: [("btn", "导出"), ("btn", "偏好设置"), ("btn", "边栏")]
+        )!
+        check(jitMemory.distilledClick(for: changedPage, words: "点击导出") == nil,
+              "distilledClick returns nil when page signature changes")
+
+        // Multi-step (2-step) route with uses >= 2 must NOT be distilled
+        for _ in 0..<2 {
+            var multiTrial = InterfaceMemory.Trial(generation: jitMemory.generation)
+            multiTrial.add(page: jitPage, id: 1, changed: true, journalID: UUID())
+            multiTrial.add(page: jitResultPage, id: 2, changed: true, journalID: UUID())
+            check(jitMemory.finish(multiTrial, words: "打开边栏", result: jitResultPage, verified: true),
+                  "JIT multi-step verified finish recorded")
+        }
+        check(jitMemory.distilledClick(for: jitPage, words: "打开边栏") == nil,
+              "distilledClick does NOT distill multi-step routes even when uses >= 2")
+
+        jitMemory.recordJITOutcome(page: jitPage, words: "点击导出", controlID: 0, succeeded: true)
+        check(jitMemory.distilledClick(for: jitPage, words: "点击导出") ==
+              InterfaceMemory.DistilledClick(controlID: 0, uses: 3, bundle: jitBundle),
+              "recordJITOutcome(succeeded: true) bumps uses from 2 to 3")
+        jitMemory.recordJITOutcome(page: jitPage, words: "点击导出", controlID: 0, succeeded: false)
+        check(jitMemory.distilledClick(for: jitPage, words: "点击导出") == nil,
+              "recordJITOutcome(succeeded: false) immediately deoptimizes stale route")
+
+        // 19.3 AXReflexPolicy, AXReflexWaiter & FrameMonitor.waitUntilSettled 1-sample fast exit
+        check(!AXReflexPolicy.watchedNotifications.isEmpty &&
+              AXReflexPolicy.watchedNotifications.contains(kAXFocusedUIElementChangedNotification as String) &&
+              AXReflexPolicy.watchedNotifications.contains(kAXValueChangedNotification as String),
+              "AXReflexPolicy.watchedNotifications includes focus and value change notifications")
+        check(approx(AXReflexPolicy.resolvedMinWait(signalElapsed: 0.01, fallbackMinWait: 0.12), 0.025) &&
+              approx(AXReflexPolicy.resolvedMinWait(signalElapsed: 0.0, fallbackMinWait: 0.12), 0.025),
+              "AXReflexPolicy.resolvedMinWait returns 0.025 when signalElapsed is finite >= 0")
+        check(approx(AXReflexPolicy.resolvedMinWait(signalElapsed: nil, fallbackMinWait: 0.5), 0.12) &&
+              approx(AXReflexPolicy.resolvedMinWait(signalElapsed: nil, fallbackMinWait: 0.005), 0.02) &&
+              approx(AXReflexPolicy.resolvedMinWait(signalElapsed: nil, fallbackMinWait: .nan), 0.12),
+              "AXReflexPolicy.resolvedMinWait clamps fallback minWait cleanly")
+        check(AXReflexPolicy.resolvedStableSamples(signalFired: true, defaultSamples: 2) == 1 &&
+              AXReflexPolicy.resolvedStableSamples(signalFired: false, defaultSamples: 2) == 2 &&
+              AXReflexPolicy.resolvedStableSamples(signalFired: false, defaultSamples: 0) == 1,
+              "AXReflexPolicy.resolvedStableSamples resolves 1 on signal and max(1, default) otherwise")
+
+        let reflexWaiter = AXReflexWaiter()
+        reflexWaiter.start(pid: 0)
+        reflexWaiter.start(pid: -5)
+        check(!reflexWaiter.didFire, "AXReflexWaiter ignores pid <= 0 safely")
+        let reflexZeroResult = await reflexWaiter.waitForSignal(timeout: 0)
+        check(reflexZeroResult == nil, "AXReflexWaiter.waitForSignal(timeout: 0) returns nil")
+        reflexWaiter.stop()
+        reflexWaiter.stop()
+        check(!reflexWaiter.didFire, "AXReflexWaiter.stop() is idempotent")
+
+        let reflexBeforeImg = base
+        let reflexAfterImg = image(CGRect(x: 0, y: 0, width: 256, height: 256))
+        let reflexBeforeFP = FrameMonitor.fingerprint(of: reflexBeforeImg)!
+        var reflexPolls = 0
+        let fastSettle = try! await FrameMonitor.waitUntilSettled(
+            initial: reflexBeforeFP,
+            minWait: 0.0,
+            maxWait: 1.0,
+            pollInterval: 0.5,
+            stableSamplesRequired: 1
+        ) {
+            reflexPolls += 1
+            return reflexAfterImg
+        }
+        check(fastSettle.samples == 1 && reflexPolls == 1 && fastSettle.settled && fastSettle.changedFromInitial,
+              "FrameMonitor.waitUntilSettled with stableSamplesRequired=1 exits immediately on first changed frame")
+
+        // 20. Multi-window discovery & smart window matching (DesktopEngine.matchWindowIndex).
+        let multiWindows: [AppWindowSummary] = [
+            AppWindowSummary(title: "GitHub - groudig", minimized: false, isMain: true, onScreen: true, index: 0),
+            AppWindowSummary(title: "PTA | 程序设计类实验辅助教学平台", minimized: true, isMain: false, onScreen: false, index: 1),
+            AppWindowSummary(title: "知乎 - 人工智能专栏", minimized: true, isMain: false, onScreen: false, index: 2)
+        ]
+        check(DesktopEngine.matchWindowIndex(in: multiWindows, forQuery: "帮我打开Safari里面的PTA页面") == 1,
+              "matchWindowIndex matches minimized PTA window by ASCII token")
+        check(DesktopEngine.matchWindowIndex(in: multiWindows, forQuery: "切到知乎那个窗口看看") == 2,
+              "matchWindowIndex matches minimized window by Chinese title")
+        check(DesktopEngine.matchWindowIndex(in: multiWindows, forQuery: "打开Safari隐藏的程序设计页面") == 1,
+              "matchWindowIndex matches minimized window by Chinese substring")
+        check(DesktopEngine.matchWindowIndex(in: multiWindows, forQuery: "看看GitHub页面") == 0,
+              "matchWindowIndex matches on-screen main window")
+        let tiedWindows: [AppWindowSummary] = [
+            AppWindowSummary(title: "PTA 题目列表 - 1", minimized: true, isMain: false, onScreen: false, index: 0),
+            AppWindowSummary(title: "PTA 提交记录 - 2", minimized: true, isMain: false, onScreen: false, index: 1)
+        ]
+        check(DesktopEngine.matchWindowIndex(in: tiedWindows, forQuery: "帮我找一下PTA窗口") == nil,
+              "matchWindowIndex returns nil on ambiguous tie")
+        check(DesktopEngine.matchWindowIndex(in: tiedWindows, forQuery: "帮我找一下PTA提交记录") == 1,
+              "matchWindowIndex resolves tie when extra token distinguishes one window")
+        check(DesktopEngine.matchWindowIndex(in: multiWindows, forQuery: "请帮我打开Safari窗口看看隐藏页面") == nil,
+              "matchWindowIndex ignores generic stopwords and browser names")
+        check(DesktopEngine.matchWindowIndex(in: [], forQuery: "PTA") == nil &&
+              DesktopEngine.matchWindowIndex(in: multiWindows, forQuery: "   ") == nil,
+              "matchWindowIndex returns nil on empty windows or blank query")
+
+        // 21. Spurious voice-interrupt rejection vs clear close-range stop & steering (Session.shouldPauseForVoiceInterrupt).
+        check(!Session.shouldPauseForVoiceInterrupt(text: "这个", snr: 3.0, speechTime: 0.2, audibleTime: 0.1),
+              "shouldPauseForVoiceInterrupt rejects ambient faint 2-char noise")
+        check(!Session.shouldPauseForVoiceInterrupt(text: "点[unk]左边", snr: 7.0, speechTime: 0.5, audibleTime: 0.4),
+              "shouldPauseForVoiceInterrupt rejects [unk] transcript")
+        check(!Session.shouldPauseForVoiceInterrupt(text: "嗯嗯", snr: 7.0, speechTime: 0.5, audibleTime: 0.4),
+              "shouldPauseForVoiceInterrupt rejects quiet filler 嗯嗯")
+        check(!Session.shouldPauseForVoiceInterrupt(text: "哈哈", snr: 7.0, speechTime: 0.5, audibleTime: 0.4),
+              "shouldPauseForVoiceInterrupt rejects filler 哈哈")
+        check(!Session.shouldPauseForVoiceInterrupt(text: "点左边那个", snr: 7.0, speechTime: 0.18, audibleTime: 0.18),
+              "shouldPauseForVoiceInterrupt rejects too-short speech duration")
+        check(!Session.shouldPauseForVoiceInterrupt(text: "点左边那个", snr: 7.0, speechTime: 0.80, audibleTime: 0.15),
+              "shouldPauseForVoiceInterrupt rejects low audible ratio")
+        check(!Session.shouldPauseForVoiceInterrupt(text: "停", snr: 3.0, speechTime: 0.25, audibleTime: 0.20),
+              "shouldPauseForVoiceInterrupt rejects faint stop phrase")
+        check(Session.shouldPauseForVoiceInterrupt(text: "停", snr: 5.0, speechTime: 0.20, audibleTime: 0.15),
+              "shouldPauseForVoiceInterrupt accepts clear close-range stop phrase 停")
+        check(Session.shouldPauseForVoiceInterrupt(text: "算了", snr: 5.0, speechTime: 0.20, audibleTime: 0.15),
+              "shouldPauseForVoiceInterrupt accepts clear close-range stop phrase 算了")
+        check(Session.shouldPauseForVoiceInterrupt(text: "点左边那个", snr: 6.0, speechTime: 0.45, audibleTime: 0.30),
+              "shouldPauseForVoiceInterrupt accepts clear deliberate mid-task steering")
+
         print("P3 checks",checks)
     }
 }

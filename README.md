@@ -6,7 +6,12 @@
 
 ## 核心特性
 
-- **首击与 He 思考延迟优化 & 轻量 `SCStream` 帧缓存**：ACP 会话支持空闲静默刷新（避免多图上下文累积拖慢后续推理）、界面任务首轮直带前台窗口截图、精简提示词与 1024/1280 送图压缩；新增 `WindowFrameCache` 轻量内存 `SCStream` 窗口帧缓存（~4 fps、12 秒空闲自动停止、遇隐私窗口或密码框即时作废），进一步压缩重复截屏耗时；常见滚动/续滚、缩放、低风险通用快捷键、浏览器标签导航与常用文件夹打开走 1ms 本地直达指令（`InstantCommands`），零模型调用即刻响应。
+- **首击与 He 思考延迟优化、JIT 动作蒸馏与 `AXObserver` 神经反射**：
+  - **JIT 动作蒸馏零模型瞬发（`InterfaceMemory`）**：同一应用与界面下连续 2 次经核验的单步低风险点击路线自动蒸馏为本地瞬发通道，零模型调用即刻命中；若控件变化或执行失败自动去优化（deopt）并无缝回退到 He 自愈。
+  - **`AXObserver` 神经反射驱动降延迟（`AXReflex`）**：监听目标应用控件树焦点/值变化事件驱动步间结算，缩短无效固定等待，加快连续操作节奏。
+  - **ACP 会话刷新、`SCStream` 帧缓存与 1ms 本地指令**：ACP 会话支持空闲静默刷新、首轮直带前台窗口截图、精简提示词与 1024/1280 送图压缩；`WindowFrameCache` 轻量内存 `SCStream` 窗口帧缓存（~4 fps、12 秒空闲自动停止、遇隐私窗口或密码框即时作废）；常见滚动/续滚、缩放、低风险通用快捷键、浏览器标签导航与常用文件夹打开走 1ms 本地直达指令（`InstantCommands`）。
+- **多窗口全局检索 & 隐藏/最小化/跨桌面窗口自动唤出**：支持检索同一应用下所有普通、后台、最小化及跨 macOS Space 窗口，直接按中英文关键词精准唤出并切至目标窗口（跳过隐私保护窗口），同步向 He 提供多窗口摘要避免漏找。
+- **防误打断近场语音 & 触控板惯性过滤**：任务执行中严格按近场声学信噪比与有效语长过滤环境人声/杂音，超出近场范围自动恢复执行不中断；手势监测过滤 macOS 触控板惯性滚动余波，避免误判用户接管。
 - **Freefall / Skydive 交互与 UI 升级**：
   - **四档执行模式（`ExecutionMode`）**：支持「后台静默」「预演确认」「纯指路教学」「接管执行」一键切换；纯指路教学与屏幕标注支持自动/指定起点**箭头与连线标注（`arrow` / `line`）**，智能避让屏幕边缘清晰指向目标控件。
   - **五态 60/120fps 流体光球 & 固定胶囊**：空闲 / 聆听 / 思考 / 执行 / 提示五态 GPU 平滑过渡，说话随音量实时增亮；执行中浮窗提供一键红色急停，底部状态胶囊恒定宽度不跳动。
@@ -95,10 +100,10 @@ open ./Groudig.app
 
 - `Sources/`：全部原生 Swift 源码
   - `App.swift` / `VoiceStrip.swift` / `VoiceOrb.swift` / `HexFlight.swift` / `LiveLyrics.swift` / `HistoryDrawer.swift` / `ExecutionMode.swift` / `PermissionGuide.swift` / `OnboardingView.swift` / `AppReadiness.swift` / `UpdateCheck.swift`：CLI 入口、四档执行模式、五态流体光球与顶栏浮窗、纯黑 Skydive 字幕与代码卡、最近 10 条记录抽屉、Dock 曲线进出场动画、分步权限引导与 `readiness.json` 快照、GitHub Release 自动检查更新
-  - `DesktopEngine.swift` / `WindowFrameCache.swift` / `ActionPointer.swift` / `ScreenOverlay.swift` / `VisualGrounding.swift` / `SecureFieldMask.swift` / `ScreenWatch.swift`：独立蓝色虚拟光标、Target Halo 与箭头/连线标注、轻量 `SCStream` 窗口帧缓存、多屏键鼠与菜单栏原语、SoM 标注/放大重瞄/256×160 `FrameGate`、密码框全黑遮罩与自动看屏
-  - `Session.swift` / `Helium.swift` / `StreamActions.swift` / `InstantCommands.swift` / `NextStepPlan.swift` / `FallbackStrategy.swift` / `OutcomeWatcher.swift` / `AppNotes.swift`：首击抢跑与并行后续规划、ACP 会话静默刷新与流式行解析、1ms 本地直达指令、遇阻换路自愈、发送/提交自主盯屏与应用备注
+  - `DesktopEngine.swift` / `AXReflex.swift` / `WindowFrameCache.swift` / `ActionPointer.swift` / `ScreenOverlay.swift` / `VisualGrounding.swift` / `SecureFieldMask.swift` / `ScreenWatch.swift`：独立蓝色虚拟光标、Target Halo 与箭头/连线标注、`AXObserver` 神经反射等待、多窗口全局发现与自动唤出、轻量 `SCStream` 窗口帧缓存、多屏键鼠与菜单栏原语、SoM 标注/放大重瞄/256×160 `FrameGate`、密码框全黑遮罩与自动看屏
+  - `Session.swift` / `Helium.swift` / `StreamActions.swift` / `InstantCommands.swift` / `NextStepPlan.swift` / `FallbackStrategy.swift` / `OutcomeWatcher.swift` / `AppNotes.swift`：首击抢跑与并行后续规划、防误打断近场语音判定、ACP 会话静默刷新与流式行解析、1ms 本地直达指令、遇阻换路自愈、发送/提交自主盯屏与应用备注
   - `Speech.swift` / `VoiceUpgrade.swift` / `WebSearch.swift` / `WebReader.swift`：双引擎语音识别、自然 TTS 与 Barge-In、网页搜索与阅读器
-  - `InterfaceMemory.swift` / `TeachCoach.swift` / `PrivacyAndMemory.swift`：操作经验路线、分步陪跑教学引擎、隐私防截屏护栏、操作流水撤销与跨会话记忆
+  - `InterfaceMemory.swift` / `TeachCoach.swift` / `PrivacyAndMemory.swift`：操作经验路线与 JIT 动作蒸馏、分步陪跑教学引擎、隐私防截屏护栏、操作流水撤销与跨会话记忆
   - `LatencyClock.swift` / `MCPServer.swift` / `Check.swift`：六时钟 JSONL 延迟记录与回放、`GroudigDoctor` 诊断与本地 stdio MCP Server
 - `Resources/`：应用图标、`Info.plist` 与模型协议提示词（`desktop-guide.md`、`ax-preview.md`、`screen-watch.md`、`research.md`）
 - `Vendor/`：内嵌离线语音引擎与模型（Vosk + whisper.cpp，含对应 LICENSE）

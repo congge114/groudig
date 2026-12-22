@@ -6,6 +6,14 @@ enum MouseActionButton: String {
     case left, right
 }
 
+struct AppWindowSummary: Equatable, Sendable {
+    let title: String
+    let minimized: Bool
+    let isMain: Bool
+    let onScreen: Bool
+    let index: Int
+}
+
 struct DesktopHit {
     let node: AXUIElement
     let label: String
@@ -520,6 +528,370 @@ final class DesktopEngine {
         }
     }
 
+    private nonisolated static let asciiWindowQueryStopwords: Set<String> = [
+        "safari", "chrome", "edge", "arc", "firefox", "brave", "opera", "orion", "comet", "dia",
+        "finder", "app", "tab", "tabs", "page", "pages", "window", "windows",
+        "open", "find", "show", "click", "switch", "goto", "check", "look",
+        "the", "and", "for", "with", "this", "that", "from", "into", "please"
+    ]
+
+    private nonisolated static let asciiTokenRegex = try? NSRegularExpression(pattern: #"[A-Za-z0-9]{2,}"#)
+    private nonisolated static let chineseStopRegex = try? NSRegularExpression(
+        pattern: #"请|帮我|给我|一下|打开|切到|切换|找到|寻找|找一下|看看|查看|里面|里的|中的|那个|这个|当前|所有|隐藏|最小化|网页|页面|标签页|标签|窗口|浏览器|然后|接着|还有|有没有|的|在|把|有|去|到|找"#
+    )
+    private nonisolated static let chineseChunkRegex = try? NSRegularExpression(pattern: #"[\p{Han}]{2,}"#)
+
+    /// Pure, deterministic window-title matcher for multi-window apps.
+    /// Returns the winning `AppWindowSummary.index` only when strictly unambiguous (`bestScore > secondBestScore`).
+    nonisolated static func matchWindowIndex(in windows: [AppWindowSummary], forQuery query: String) -> Int? {
+        guard !windows.isEmpty else { return nil }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // 1. Extract ASCII alphanumeric tokens (>= 2 chars, excluding generic stopwords).
+        var asciiTokens = [String]()
+        var seenAscii = Set<String>()
+        if let regex = asciiTokenRegex {
+            let ns = trimmed as NSString
+            let matches = regex.matches(in: trimmed, range: NSRange(location: 0, length: ns.length))
+            for m in matches {
+                let tok = ns.substring(with: m.range).lowercased()
+                guard !asciiWindowQueryStopwords.contains(tok), seenAscii.insert(tok).inserted else { continue }
+                asciiTokens.append(tok)
+            }
+        }
+
+        // 2. Extract Chinese keyword chunks (>= 2 chars) after splitting/stripping generic intent words.
+        var zhTokens = [String]()
+        var seenZh = Set<String>()
+        let strippedZh: String
+        if let stopRegex = chineseStopRegex {
+            let ns = trimmed as NSString
+            strippedZh = stopRegex.stringByReplacingMatches(
+                in: trimmed,
+                range: NSRange(location: 0, length: ns.length),
+                withTemplate: " "
+            )
+        } else {
+            strippedZh = trimmed
+        }
+        if let chunkRegex = chineseChunkRegex {
+            let ns = strippedZh as NSString
+            let matches = chunkRegex.matches(in: strippedZh, range: NSRange(location: 0, length: ns.length))
+            for m in matches {
+                let chunk = ns.substring(with: m.range)
+                guard seenZh.insert(chunk).inserted else { continue }
+                zhTokens.append(chunk)
+            }
+        }
+
+        guard !asciiTokens.isEmpty || !zhTokens.isEmpty else { return nil }
+
+        var bestIndex: Int?
+        var bestScore = 0
+        var secondBestScore = 0
+
+        for win in windows {
+            let title = win.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
+            let lowerTitle = title.lowercased()
+
+            var titleAsciiWords = Set<String>()
+            if let regex = asciiTokenRegex {
+                let ns = lowerTitle as NSString
+                for m in regex.matches(in: lowerTitle, range: NSRange(location: 0, length: ns.length)) {
+                    titleAsciiWords.insert(ns.substring(with: m.range))
+                }
+            }
+
+            var score = 0
+            for tok in asciiTokens {
+                if titleAsciiWords.contains(tok) {
+                    score += 6 + min(tok.count, 8)
+                } else if lowerTitle.contains(tok) {
+                    score += 3 + min(tok.count, 6)
+                }
+            }
+            for chunk in zhTokens {
+                if title.contains(chunk) {
+                    score += 5 + min(chunk.count, 8)
+                } else if chunk.count >= 4 {
+                    // Allow matching a meaningful 2-char sub-keyword only if the full chunk didn't match.
+                    let chars = Array(chunk)
+                    var matchedSub = false
+                    for i in 0...(chars.count - 2) {
+                        let sub = String(chars[i...(i + 1)])
+                        if title.contains(sub) {
+                            matchedSub = true
+                            break
+                        }
+                    }
+                    if matchedSub {
+                        score += 2
+                    }
+                }
+            }
+
+            if score > bestScore {
+                secondBestScore = bestScore
+                bestScore = score
+                bestIndex = win.index
+            } else if score > secondBestScore {
+                secondBestScore = score
+            }
+        }
+
+        guard bestScore > 0, bestScore > secondBestScore else { return nil }
+        return bestIndex
+    }
+
+    private func collectAXWindows(for app: NSRunningApplication) -> [AXUIElement] {
+        guard !app.isTerminated, AXIsProcessTrusted() else { return [] }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root, 0.25)
+        var result = [AXUIElement]()
+        if let wins = attr(root, kAXWindowsAttribute) as? [AXUIElement] {
+            result.append(contentsOf: wins)
+        }
+        for key in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            if let ref = attr(root, key), CFGetTypeID(ref) == AXUIElementGetTypeID() {
+                let win = ref as! AXUIElement
+                if !result.contains(where: { CFEqual($0, win) }) {
+                    result.append(win)
+                }
+            }
+        }
+        return result
+    }
+
+    private func cgWindowTitles(for pid: pid_t, option: CGWindowListOption) -> [(title: String, onScreen: Bool)] {
+        guard let rows = CGWindowListCopyWindowInfo(option, kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var items = [(title: String, onScreen: Bool)]()
+        for row in rows {
+            guard (row[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (row[kCGWindowLayer as String] as? Int) == 0,
+                  let bounds = row[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 120, rect.height >= 90 else {
+                continue
+            }
+            let rawTitle = (row[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawTitle.isEmpty else { continue }
+            let alpha = row[kCGWindowAlpha as String] as? Double ?? 0
+            let onScreenFlag = (row[kCGWindowIsOnscreen as String] as? Bool) ?? (alpha > 0)
+            items.append((String(rawTitle.prefix(80)), onScreenFlag && alpha > 0))
+        }
+        return items
+    }
+
+    /// Lists non-privacy-blocked windows for `app`, combining AX windows (including minimized/background)
+    /// and CGWindowList `.optionAll` entries for windows sitting on other macOS Spaces.
+    func listWindows(for app: NSRunningApplication) -> [AppWindowSummary] {
+        guard !app.isTerminated, AXIsProcessTrusted() else { return [] }
+        let pid = app.processIdentifier
+        let onScreenRows = cgWindowTitles(for: pid, option: [.optionOnScreenOnly, .excludeDesktopElements])
+        let onScreenTitles = Set(onScreenRows.map { $0.title.lowercased() })
+
+        let axWindows = collectAXWindows(for: app)
+        var summaries = [AppWindowSummary]()
+        var seenTitles = Set<String>()
+
+        for win in axWindows.prefix(12) {
+            let rawTitle = (attr(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = String(rawTitle.prefix(80))
+            if PrivacyShield.shared.blockReason(app: app, windowTitle: title) != nil {
+                continue
+            }
+            let minimized = (attr(win, kAXMinimizedAttribute) as? Bool) ?? false
+            let isMain = (attr(win, kAXMainAttribute) as? Bool) ?? false
+            let onScreen = !minimized && !app.isHidden && (title.isEmpty ? hasOnScreenWindow(for: app) : onScreenTitles.contains(title.lowercased()))
+            summaries.append(AppWindowSummary(
+                title: title,
+                minimized: minimized,
+                isMain: isMain,
+                onScreen: onScreen,
+                index: summaries.count
+            ))
+            if !title.isEmpty {
+                seenTitles.insert(title.lowercased())
+            }
+        }
+
+        // Supplement with windows on other macOS Spaces that AX may omit.
+        let allRows = cgWindowTitles(for: pid, option: [.optionAll, .excludeDesktopElements])
+        for row in allRows where summaries.count < 12 {
+            let key = row.title.lowercased()
+            guard !seenTitles.contains(key) else { continue }
+            if PrivacyShield.shared.blockReason(app: app, windowTitle: row.title) != nil {
+                continue
+            }
+            seenTitles.insert(key)
+            summaries.append(AppWindowSummary(
+                title: row.title,
+                minimized: false,
+                isMain: false,
+                onScreen: row.onScreen && !app.isHidden,
+                index: summaries.count
+            ))
+        }
+
+        return summaries
+    }
+
+    /// Finds and surfaces a specific window of `app` whose title unambiguously matches `query`,
+    /// unminimizing and raising it so single-window capture sees it immediately.
+    func focusWindow(for app: NSRunningApplication, matchingQuery query: String, appURL: URL? = nil) async -> String? {
+        guard !app.isTerminated,
+              PrivacyShield.shared.blockReason(app: app, windowTitle: "") == nil else {
+            return nil
+        }
+        if app.isHidden {
+            _ = app.unhide()
+            try? await Task.sleep(nanoseconds: 60_000_000)
+        }
+        guard AXIsProcessTrusted() else { return nil }
+        let axWindows = collectAXWindows(for: app)
+        guard !axWindows.isEmpty else { return nil }
+
+        let onScreenRows = cgWindowTitles(for: app.processIdentifier, option: [.optionOnScreenOnly, .excludeDesktopElements])
+        let onScreenTitles = Set(onScreenRows.map { $0.title.lowercased() })
+
+        var eligibleAX = [AXUIElement]()
+        var summaries = [AppWindowSummary]()
+        for win in axWindows.prefix(12) {
+            let rawTitle = (attr(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = String(rawTitle.prefix(80))
+            if PrivacyShield.shared.blockReason(app: app, windowTitle: title) != nil {
+                continue
+            }
+            let minimized = (attr(win, kAXMinimizedAttribute) as? Bool) ?? false
+            let isMain = (attr(win, kAXMainAttribute) as? Bool) ?? false
+            let onScreen = !minimized && !app.isHidden && onScreenTitles.contains(title.lowercased())
+            summaries.append(AppWindowSummary(
+                title: title,
+                minimized: minimized,
+                isMain: isMain,
+                onScreen: onScreen,
+                index: eligibleAX.count
+            ))
+            eligibleAX.append(win)
+        }
+
+        guard let winIdx = Self.matchWindowIndex(in: summaries, forQuery: query),
+              eligibleAX.indices.contains(winIdx) else {
+            return nil
+        }
+
+        let targetWin = eligibleAX[winIdx]
+        let summary = summaries[winIdx]
+        if summary.minimized {
+            _ = AXUIElementSetAttributeValue(targetWin, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        _ = AXUIElementSetAttributeValue(targetWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementPerformAction(targetWin, kAXRaiseAction as CFString)
+        app.activate(options: [.activateAllWindows])
+        if !hasOnScreenWindow(for: app), let url = appURL ?? app.bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+            _ = AXUIElementSetAttributeValue(targetWin, kAXMainAttribute as CFString, kCFBooleanTrue)
+            _ = AXUIElementPerformAction(targetWin, kAXRaiseAction as CFString)
+        }
+        for _ in 0..<10 {
+            if Task.isCancelled { return nil }
+            if hasOnScreenWindow(for: app) {
+                return summary.title
+            }
+            try? await Task.sleep(nanoseconds: 55_000_000)
+        }
+        return hasOnScreenWindow(for: app) ? summary.title : nil
+    }
+
+    /// Formats a compact multi-window summary for model context (returns `nil` for single-window apps).
+    func appWindowsPromptSummary(for app: NSRunningApplication, currentTitle: String) -> String? {
+        let windows = listWindows(for: app)
+        guard windows.count > 1 else { return nil }
+        let currentNorm = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let listed = windows.prefix(8).enumerated().map { idx, win -> String in
+            let title = win.title.isEmpty ? "未命名窗口" : String(win.title.prefix(28))
+            let tag: String
+            if win.minimized {
+                tag = "最小化"
+            } else if (!currentNorm.isEmpty && win.title.lowercased() == currentNorm) || (currentNorm.isEmpty && win.isMain) {
+                tag = "当前"
+            } else {
+                tag = "后台"
+            }
+            return "\(idx + 1).\(title)[\(tag)]"
+        }.joined(separator: "；")
+        let full = "同应用共 \(windows.count) 个窗口：\(listed)（若目标不在当前窗口，可用 menubar [\"窗口\",\"目标标题\"] 或 hotkey cmd+` 切换查找）"
+        guard full.count > 320 else { return full }
+        return String(full.prefix(319)) + "…"
+    }
+
+    /// Returns `true` iff `app` is live, unhidden, and currently has a normal on-screen window
+    /// on the active Space (`layer == 0`, `>= 120x90`, `alpha > 0`).
+    func hasOnScreenWindow(for app: NSRunningApplication) -> Bool {
+        guard !app.isTerminated, !app.isHidden else { return false }
+        let pid = app.processIdentifier
+        guard let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return false
+        }
+        for row in rows {
+            guard (row[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (row[kCGWindowLayer as String] as? Int) == 0,
+                  let alpha = row[kCGWindowAlpha as String] as? Double, alpha > 0,
+                  let bounds = row[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 120, rect.height >= 90 else {
+                continue
+            }
+            return true
+        }
+        return false
+    }
+
+    /// Surfaces a minimized, hidden, or other-Space window for `app` only when no on-screen window
+    /// is already visible on the current Space (preserving background focus when already visible).
+    func revealWindowIfNeeded(for app: NSRunningApplication, appURL: URL? = nil) async -> Bool {
+        if hasOnScreenWindow(for: app) { return true }
+        guard !app.isTerminated,
+              PrivacyShield.shared.blockReason(app: app, windowTitle: "") == nil else {
+            return false
+        }
+        if app.isHidden {
+            _ = app.unhide()
+        }
+        if AXIsProcessTrusted() {
+            let candidates = collectAXWindows(for: app)
+            var unminimizedCount = 0
+            for win in candidates {
+                if (attr(win, kAXMinimizedAttribute) as? Bool) == true {
+                    let title = (attr(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard PrivacyShield.shared.blockReason(app: app, windowTitle: title) == nil else { continue }
+                    _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+                    _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
+                    unminimizedCount += 1
+                    if unminimizedCount >= 4 { break }
+                }
+            }
+        }
+        app.activate(options: [.activateAllWindows])
+        if let url = appURL ?? app.bundleURL {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            _ = try? await NSWorkspace.shared.openApplication(at: url, configuration: cfg)
+        }
+        for _ in 0..<10 {
+            if Task.isCancelled { return false }
+            if hasOnScreenWindow(for: app) { return true }
+            try? await Task.sleep(nanoseconds: 75_000_000)
+        }
+        return hasOnScreenWindow(for: app)
+    }
+
     func capture(preferredApp: NSRunningApplication? = nil, fullScreen: Bool = false, windowOnly: Bool = false, reusing sample: WindowTracker.Sample? = nil) async throws -> DesktopSnapshot {
         guard AXIsProcessTrusted() else { throw Problem("请允许 Groudig 使用辅助功能") }
         guard CGPreflightScreenCaptureAccess() || (!windowOnly && CGRequestScreenCaptureAccess()) else { throw Problem("请允许 Groudig 录制屏幕") }
@@ -574,15 +946,44 @@ final class DesktopEngine {
         }
 
         // Try capturing focused application window when not forced to fullScreen.
-        if !fullScreen, let app = targetApp, let axWin = targetAXWindow, let axRect = targetWindowRect {
+        if !fullScreen, let app = targetApp {
             let pid = app.processIdentifier
-            let matched = content.windows.first { w in
+            let candidates = content.windows.filter { w in
                 w.owningApplication?.processID == pid && w.windowLayer == 0 &&
-                abs(w.frame.minX - axRect.minX) < 6 && abs(w.frame.minY - axRect.minY) < 6 &&
-                abs(w.frame.width - axRect.width) < 6 && abs(w.frame.height - axRect.height) < 6
+                w.frame.width >= 120 && w.frame.height >= 90
+            }
+            var matched: SCWindow?
+            if let axRect = targetWindowRect {
+                matched = candidates.first { w in
+                    abs(w.frame.minX - axRect.minX) < 6 && abs(w.frame.minY - axRect.minY) < 6 &&
+                    abs(w.frame.width - axRect.width) < 6 && abs(w.frame.height - axRect.height) < 6
+                }
+            }
+            if matched == nil {
+                if let axRect = targetWindowRect {
+                    matched = candidates.min { a, b in
+                        let da = hypot(a.frame.midX - axRect.midX, a.frame.midY - axRect.midY)
+                            + abs(a.frame.width - axRect.width) + abs(a.frame.height - axRect.height)
+                        let db = hypot(b.frame.midX - axRect.midX, b.frame.midY - axRect.midY)
+                            + abs(b.frame.width - axRect.width) + abs(b.frame.height - axRect.height)
+                        return da < db
+                    }
+                } else {
+                    matched = candidates.max { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }
+                }
+            }
+            if matched != nil && targetAXWindow == nil {
+                let root = AXUIElementCreateApplication(pid)
+                AXUIElementSetMessagingTimeout(root, 0.35)
+                let retryRef = attr(root, kAXFocusedWindowAttribute)
+                    ?? attr(root, kAXMainWindowAttribute)
+                    ?? (attr(root, kAXWindowsAttribute) as? [AXUIElement])?.first
+                if let retryRef, CFGetTypeID(retryRef) == AXUIElementGetTypeID() {
+                    targetAXWindow = (retryRef as! AXUIElement)
+                }
             }
 
-            if let w = matched {
+            if let w = matched, let axWin = targetAXWindow {
                 let preAXTitle = (attr(axWin, kAXTitleAttribute) as? String) ?? ""
                 let preWinTitle = w.title ?? ""
                 if let blocked = PrivacyShield.shared.blockReason(app: app, windowTitle: preWinTitle)

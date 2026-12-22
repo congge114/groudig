@@ -344,9 +344,9 @@ struct FlowFrame: View {
             ]
         case .attention:
             colors = [
-                Color(red: 0.38, green: 0.20, blue: 0.11).opacity(alpha),
-                Color(red: 0.22, green: 0.11, blue: 0.07).opacity(opaque ? 1.0 : 0.88),
-                Color(red: 0.11, green: 0.06, blue: 0.05).opacity(opaque ? 1.0 : 0.94)
+                Color(red: 0.10, green: 0.46, blue: 0.80).opacity(alpha),
+                Color(red: 0.04, green: 0.24, blue: 0.52).opacity(opaque ? 1.0 : 0.88),
+                Color(red: 0.02, green: 0.12, blue: 0.30).opacity(opaque ? 1.0 : 0.94)
             ]
         }
         return RadialGradient(
@@ -369,7 +369,7 @@ struct FlowFrame: View {
         case .acting:
             tint = Color(red: 0.44, green: 0.82, blue: 1.0).opacity(0.46)
         case .attention:
-            tint = Color(red: 1.0, green: 0.58, blue: 0.28).opacity(0.42)
+            tint = Color(red: 0.42, green: 0.86, blue: 1.0).opacity(0.36)
         }
         return RadialGradient(
             colors: [tint, .clear],
@@ -411,8 +411,8 @@ struct FlowFrame: View {
             top = Color(red: 0.86, green: 0.96, blue: 1.0).opacity(0.84)
             bottom = Color(red: 0.22, green: 0.66, blue: 1.0).opacity(0.58)
         case .attention:
-            top = Color(red: 1.0, green: 0.88, blue: 0.68).opacity(0.72)
-            bottom = Color(red: 0.98, green: 0.44, blue: 0.34).opacity(0.52)
+            top = Color(red: 0.84, green: 0.96, blue: 1.0).opacity(0.68)
+            bottom = Color(red: 0.18, green: 0.72, blue: 1.0).opacity(0.46)
         }
         return LinearGradient(
             colors: [top, Color.white.opacity(0.08), bottom],
@@ -980,14 +980,14 @@ private struct ActingStaticCore: View {
     }
 }
 
-// MARK: - Attention State Layers (Warm Amber-Coral Breathing Rim + Soft Glow)
+// MARK: - Attention State Layers (Calm Cyan-Blue Breathing Rim + Soft Glow)
 
 private enum AttentionPalette {
     static let rimGradient = LinearGradient(
         colors: [
-            Color(red: 1.0, green: 0.78, blue: 0.30),
-            Color(red: 0.99, green: 0.52, blue: 0.22),
-            Color(red: 0.97, green: 0.38, blue: 0.38)
+            Color(red: 0.56, green: 0.92, blue: 1.0),
+            Color(red: 0.20, green: 0.74, blue: 1.0),
+            Color(red: 0.12, green: 0.54, blue: 0.98)
         ],
         startPoint: .topLeading,
         endPoint: .bottomTrailing
@@ -1000,13 +1000,13 @@ private struct AttentionBreathHalo: View {
 
     var body: some View {
         ZStack {
-            // Soft warm ambient glow breathing cleanly inside size (GPU opacity only)
+            // Soft cyan-blue ambient glow breathing cleanly inside size (GPU opacity only)
             Circle()
                 .fill(
                     RadialGradient(
                         colors: [
-                            Color(red: 1.0, green: 0.60, blue: 0.24).opacity(0.46),
-                            Color(red: 0.98, green: 0.40, blue: 0.34).opacity(0.22),
+                            Color(red: 0.20, green: 0.78, blue: 1.0).opacity(0.38),
+                            Color(red: 0.10, green: 0.52, blue: 0.98).opacity(0.18),
                             .clear
                         ],
                         center: .center,
@@ -1014,25 +1014,17 @@ private struct AttentionBreathHalo: View {
                         endRadius: size * 0.50
                     )
                 )
-                .opacity(anim.active ? 1.0 : 0.42)
+                .opacity(anim.active ? 1.0 : 0.45)
 
-            // Feathered warm rim bloom
+            // Crisp cyan-blue breathing rim (zero blur pass)
             Circle()
-                .strokeBorder(AttentionPalette.rimGradient, lineWidth: max(2.2, size * 0.068))
-                .frame(width: size * 0.89, height: size * 0.89)
-                .blur(radius: size * 0.024)
-                .scaleEffect(anim.active ? 1.025 : 0.975)
-                .opacity(anim.active ? 0.74 : 0.32)
-
-            // Crisp amber-coral breathing rim
-            Circle()
-                .strokeBorder(AttentionPalette.rimGradient, lineWidth: max(1.6, size * 0.042))
+                .strokeBorder(AttentionPalette.rimGradient, lineWidth: max(1.5, size * 0.038))
                 .frame(width: size * 0.90, height: size * 0.90)
                 .scaleEffect(anim.active ? 1.02 : 0.98)
-                .opacity(anim.active ? 1.0 : 0.56)
+                .opacity(anim.active ? 0.92 : 0.50)
         }
         .onAppear {
-            withAnimation(.easeInOut(duration: 1.35).repeatForever(autoreverses: true)) {
+            withAnimation(.easeInOut(duration: 1.50).repeatForever(autoreverses: true)) {
                 anim.active = true
             }
         }
@@ -1049,7 +1041,7 @@ private struct AttentionStaticHalo: View {
                 .fill(
                     RadialGradient(
                         colors: [
-                            Color(red: 1.0, green: 0.60, blue: 0.24).opacity(0.34),
+                            Color(red: 0.20, green: 0.78, blue: 1.0).opacity(0.30),
                             .clear
                         ],
                         center: .center,
@@ -1059,7 +1051,7 @@ private struct AttentionStaticHalo: View {
                 )
 
             Circle()
-                .strokeBorder(AttentionPalette.rimGradient, lineWidth: max(1.6, size * 0.042))
+                .strokeBorder(AttentionPalette.rimGradient, lineWidth: max(1.5, size * 0.038))
                 .frame(width: size * 0.90, height: size * 0.90)
         }
         .allowsHitTesting(false)
@@ -1075,8 +1067,8 @@ private struct AttentionInnerGlow: View {
             .fill(
                 RadialGradient(
                     colors: [
-                        Color(red: 1.0, green: 0.72, blue: 0.34).opacity(0.56),
-                        Color(red: 0.98, green: 0.42, blue: 0.32).opacity(0.34),
+                        Color(red: 0.52, green: 0.92, blue: 1.0).opacity(0.52),
+                        Color(red: 0.14, green: 0.66, blue: 1.0).opacity(0.32),
                         .clear
                     ],
                     center: UnitPoint(x: 0.50, y: 0.56),
@@ -1084,9 +1076,9 @@ private struct AttentionInnerGlow: View {
                     endRadius: diameter * 0.48
                 )
             )
-            .opacity(anim.active ? 1.0 : 0.48)
+            .opacity(anim.active ? 1.0 : 0.50)
             .onAppear {
-                withAnimation(.easeInOut(duration: 1.35).repeatForever(autoreverses: true)) {
+                withAnimation(.easeInOut(duration: 1.50).repeatForever(autoreverses: true)) {
                     anim.active = true
                 }
             }
@@ -1102,8 +1094,8 @@ private struct AttentionStaticInnerGlow: View {
             .fill(
                 RadialGradient(
                     colors: [
-                        Color(red: 1.0, green: 0.72, blue: 0.34).opacity(0.42),
-                        Color(red: 0.98, green: 0.42, blue: 0.32).opacity(0.24),
+                        Color(red: 0.52, green: 0.92, blue: 1.0).opacity(0.40),
+                        Color(red: 0.14, green: 0.66, blue: 1.0).opacity(0.24),
                         .clear
                     ],
                     center: UnitPoint(x: 0.50, y: 0.56),
@@ -1174,8 +1166,8 @@ private struct OrbGlyphView: View, Equatable {
             ]
         case .attention:
             return [
-                Color(red: 1.0, green: 0.94, blue: 0.82).opacity(0.92),
-                Color(red: 0.98, green: 0.68, blue: 0.44).opacity(0.84)
+                Color(red: 0.88, green: 0.96, blue: 1.0).opacity(0.88),
+                Color(red: 0.48, green: 0.86, blue: 1.0).opacity(0.82)
             ]
         }
     }
@@ -1191,7 +1183,7 @@ private struct OrbGlyphView: View, Equatable {
         case .acting:
             return Color.white.opacity(0.84)
         case .attention:
-            return Color(red: 1.0, green: 0.88, blue: 0.66).opacity(0.72)
+            return Color.white.opacity(0.68)
         }
     }
 }
