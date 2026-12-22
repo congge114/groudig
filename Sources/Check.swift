@@ -60,10 +60,25 @@ enum Check {
         } catch {print(error.localizedDescription);exit(1)}
     }
 
+    static func appReadinessSummaryLine(_ record: AppReadinessRecord?) -> String {
+        guard let record else {
+            return "  [i] Groudig.app 权限快照 — 尚未生成 App 权限快照（请打开一次 Groudig.app）"
+        }
+        let ax = record.accessibility ? "✓" : "✗"
+        let sr = record.screenRecording ? "✓" : "✗"
+        let he = record.heReady ? "✓" : "✗"
+        let problemsText = record.problems.isEmpty ? "无异常" : "待处理: \(record.problems.joined(separator: ", "))"
+        return "  [i] Groudig.app 权限快照（v\(record.appVersion) · \(record.checkedAt)）— 辅助功能:\(ax) 录屏:\(sr) 麦克风:\(record.microphone) He:\(he)（\(problemsText)）"
+    }
+
     @discardableResult
     static func runDoctor(exitOnFinish: Bool = true) -> Int32 {
         let report = GroudigDoctor.run()
+        let readiness = AppReadinessRecord.load()
         print(report.formatted())
+        print("")
+        print("App 自身权限快照（与终端 TCC 独立）：")
+        print(appReadinessSummaryLine(readiness))
         let code: Int32 = report.allPassed ? 0 : 1
         if exitOnFinish { exit(code) }
         return code

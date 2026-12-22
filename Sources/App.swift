@@ -109,9 +109,21 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
     private var setupWindow:NSWindow?
     func applicationDidFinishLaunching(_ notification:Notification){
         guide.refresh()
-        if guide.ready {startDemo();return}
+        let initialReadiness=AppReadinessRecord.current(heReady:session.heReady)
+        AppReadinessRecord.write(initialReadiness)
+        UpdateController.shared.checkOnLaunchIfNeeded()
+        if guide.ready {
+            startDemo()
+            if OnboardingStore.shouldAutoShow(readiness:initialReadiness) {
+                OnboardingWindowController.shared.show(heReady:{ [weak session] in session?.heReady ?? false })
+            }
+            return
+        }
         let menu=NSMenu(),appMenu=NSMenu(),item=NSMenuItem()
         menu.addItem(item);item.submenu=appMenu
+        appMenu.addItem(withTitle:"权限引导…",action:#selector(showOnboarding),keyEquivalent:"").target=self
+        appMenu.addItem(withTitle:"检查更新…",action:#selector(checkForUpdates),keyEquivalent:"").target=self
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle:"退出 Groudig",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         NSApp.mainMenu=menu
         let setup=NSWindow(contentRect:NSRect(x:0,y:0,width:510,height:430),
@@ -177,6 +189,9 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         placement.addItem(withTitle:"顶部靠右",action:#selector(rightStrip),keyEquivalent:"").target=self
         submenu.addItem(withTitle:"关闭设置",action:#selector(collapse),keyEquivalent:"w").target=self
         submenu.addItem(.separator())
+        submenu.addItem(withTitle:"权限引导…",action:#selector(showOnboarding),keyEquivalent:"").target=self
+        submenu.addItem(withTitle:"检查更新…",action:#selector(checkForUpdates),keyEquivalent:"").target=self
+        submenu.addItem(.separator())
         submenu.addItem(withTitle:"退出 Groudig",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         NSApp.mainMenu=menu
         let root=Panel(s:session,openCommandBar:{[weak self] in self?.toggleCommandBar()})
@@ -236,6 +251,12 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
     }
     @objc private func undoLastStep(){session.triggerUndoLast()}
     @objc private func emergencyStopTask(){session.emergencyStop()}
+    @objc private func showOnboarding(){
+        OnboardingWindowController.shared.show(heReady:{ [weak self] in self?.session.heReady ?? false })
+    }
+    @objc private func checkForUpdates(){
+        UpdateController.shared.checkNow(userInitiated:true)
+    }
     @objc private func toggleLyrics(_ item:NSMenuItem){
         strip.showLyrics.toggle()
         item.state=strip.showLyrics ? .on:.off

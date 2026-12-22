@@ -1285,6 +1285,224 @@ enum P3Check {
             check(!Session.windowRequest(negReq), "Session.windowRequest negative: \(negReq)")
         }
 
+        // 18. OpenSkydive #3/#4/#5: AppReadiness & Onboarding, UpdateCheck, FrameCachePolicy, AnnotationDrawGeometry.
+        // 18.1 AppReadinessRecord, OnboardingStore, OnboardingModel.nextActiveStep
+        let missingAllRecord = AppReadinessRecord(
+            appVersion: "1.0.0", accessibility: false, screenRecording: false, microphone: "denied", heReady: false
+        )
+        check(missingAllRecord.problems == ["accessibility", "screen-recording", "microphone", "he-disconnected"],
+              "AppReadinessRecord computes all 4 missing problems")
+        let restrictedMicRecord = AppReadinessRecord(
+            appVersion: "1.0.0", accessibility: true, screenRecording: true, microphone: "restricted", heReady: true
+        )
+        check(restrictedMicRecord.problems == ["microphone"],
+              "AppReadinessRecord flags restricted microphone")
+        let undeterminedMicRecord = AppReadinessRecord(
+            appVersion: "1.0.0", accessibility: true, screenRecording: true, microphone: "notDetermined", heReady: true
+        )
+        check(undeterminedMicRecord.problems.isEmpty,
+              "AppReadinessRecord treats notDetermined microphone as non-blocking")
+        let readyRecord = AppReadinessRecord(
+            appVersion: "1.2.0", accessibility: true, screenRecording: true, microphone: "authorized", heReady: true
+        )
+        check(readyRecord.problems.isEmpty, "AppReadinessRecord clean all-ready has empty problems")
+
+        let readinessTempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("groudig-p3-readiness-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: readinessTempDir) }
+        let readinessSubDir = readinessTempDir.appendingPathComponent("Groudig", isDirectory: true)
+        let readinessFile = readinessSubDir.appendingPathComponent("readiness.json", isDirectory: false)
+        AppReadinessRecord.write(readyRecord, to: readinessFile)
+        let loadedReadiness = AppReadinessRecord.load(from: readinessFile)
+        check(loadedReadiness == readyRecord, "AppReadinessRecord write/load round-trip")
+        let dirAttrs = try? FileManager.default.attributesOfItem(atPath: readinessSubDir.path)
+        let fileAttrs = try? FileManager.default.attributesOfItem(atPath: readinessFile.path)
+        let dirPerms = (dirAttrs?[.posixPermissions] as? NSNumber)?.intValue
+        let filePerms = (fileAttrs?[.posixPermissions] as? NSNumber)?.intValue
+        check(dirPerms == 0o700 && filePerms == 0o600,
+              "AppReadinessRecord enforces 0o700 dir and 0o600 file POSIX permissions")
+
+        let onboardSuiteName = "groudig.p3.onboarding.\(UUID().uuidString)"
+        let onboardSuite = UserDefaults(suiteName: onboardSuiteName)!
+        defer { onboardSuite.removePersistentDomain(forName: onboardSuiteName) }
+        check(OnboardingStore.shouldAutoShow(readiness: missingAllRecord, defaults: onboardSuite),
+              "OnboardingStore.shouldAutoShow true when not completed and permission missing")
+        check(!OnboardingStore.shouldAutoShow(readiness: readyRecord, defaults: onboardSuite),
+              "OnboardingStore.shouldAutoShow false when all ready")
+        OnboardingStore.setCompleted(true, defaults: onboardSuite)
+        check(OnboardingStore.isCompleted(defaults: onboardSuite) &&
+              !OnboardingStore.shouldAutoShow(readiness: missingAllRecord, defaults: onboardSuite),
+              "OnboardingStore.shouldAutoShow false once completed")
+
+        check(OnboardingModel.nextActiveStep(accessibility: false, screenRecording: true, microphone: "authorized") == 0,
+              "OnboardingModel.nextActiveStep -> 0 when accessibility missing")
+        check(OnboardingModel.nextActiveStep(accessibility: true, screenRecording: false, microphone: "authorized") == 1,
+              "OnboardingModel.nextActiveStep -> 1 when screenRecording missing")
+        check(OnboardingModel.nextActiveStep(accessibility: true, screenRecording: true, microphone: "notDetermined") == 2,
+              "OnboardingModel.nextActiveStep -> 2 when microphone not authorized")
+        check(OnboardingModel.nextActiveStep(accessibility: true, screenRecording: true, microphone: "authorized") == 3,
+              "OnboardingModel.nextActiveStep -> 3 when all permissions authorized")
+
+        // 18.2 UpdateCheck: Version, parseGitHubReleaseJSON, isUpdateAvailable, shouldThrottle
+        let v100 = UpdateCheck.Version("1.0.0")
+        let v101 = UpdateCheck.Version("v1.0.1")
+        let v110 = UpdateCheck.Version("v1.1.0")
+        let v200 = UpdateCheck.Version(" V2.0.0 ")
+        check(v100 == UpdateCheck.Version(major: 1, minor: 0, patch: 0) &&
+              v101 == UpdateCheck.Version(major: 1, minor: 0, patch: 1) &&
+              v200 == UpdateCheck.Version(major: 2, minor: 0, patch: 0),
+              "UpdateCheck.Version parses bare, v-prefixed, and whitespace/V-prefixed strings")
+        if let v100, let v101, let v110, let v200 {
+            check(v100 < v101 && v101 < v110 && v110 < v200 && !(v200 < v100),
+                  "UpdateCheck.Version comparison 1.0.0 < 1.0.1 < 1.1.0 < 2.0.0")
+            check(UpdateCheck.isUpdateAvailable(current: v100, latest: v101) &&
+                  !UpdateCheck.isUpdateAvailable(current: v101, latest: v101) &&
+                  !UpdateCheck.isUpdateAvailable(current: v200, latest: v110),
+                  "UpdateCheck.isUpdateAvailable checks strict newer version")
+        } else {
+            check(false, "UpdateCheck.Version parsed")
+        }
+        for badVer in ["1.0", "v1.0.0-beta", "1.-1.0", "abc", "", "vv1.0.0"] {
+            check(UpdateCheck.Version(badVer) == nil, "UpdateCheck.Version rejects invalid \(badVer)")
+        }
+
+        let longReleaseNotes = String(repeating: "新", count: 1400)
+        func makeReleaseJSON(tag: String = "v1.2.3", draft: Bool = false, prerelease: Bool = false,
+                             htmlURL: String = "https://github.com/congge114/groudig/releases/tag/v1.2.3",
+                             body: String = "Release notes") -> Data {
+            let obj: [String: Any] = [
+                "tag_name": tag,
+                "name": "Groudig \(tag)",
+                "body": body,
+                "html_url": htmlURL,
+                "draft": draft,
+                "prerelease": prerelease,
+                "published_at": "2026-12-22T00:00:00Z"
+            ]
+            return try! JSONSerialization.data(withJSONObject: obj)
+        }
+        let parsedRelease = UpdateCheck.parseGitHubReleaseJSON(makeReleaseJSON(body: longReleaseNotes))
+        check(parsedRelease != nil &&
+              parsedRelease?.version == UpdateCheck.Version(major: 1, minor: 2, patch: 3) &&
+              (parsedRelease?.notes.count ?? 0) <= UpdateCheck.maxNotesLength,
+              "parseGitHubReleaseJSON parses valid release and truncates notes <= 1000")
+        check(UpdateCheck.parseGitHubReleaseJSON(makeReleaseJSON(draft: true)) == nil,
+              "parseGitHubReleaseJSON rejects draft release")
+        check(UpdateCheck.parseGitHubReleaseJSON(makeReleaseJSON(prerelease: true)) == nil,
+              "parseGitHubReleaseJSON rejects prerelease")
+        check(UpdateCheck.parseGitHubReleaseJSON(makeReleaseJSON(tag: "v1.2-beta")) == nil,
+              "parseGitHubReleaseJSON rejects invalid tag")
+        check(UpdateCheck.parseGitHubReleaseJSON(makeReleaseJSON(htmlURL: "https://evil.com/congge114/groudig/releases/tag/v1.2.3")) == nil,
+              "parseGitHubReleaseJSON rejects untrusted host html_url")
+        check(UpdateCheck.parseGitHubReleaseJSON(makeReleaseJSON(htmlURL: "https://github.com/congge114/groudig/releases/../evil/v1.2.3")) == nil,
+              "parseGitHubReleaseJSON rejects path traversal html_url")
+
+        let refNow = Date(timeIntervalSince1970: 1_700_000_000)
+        check(!UpdateCheck.shouldThrottle(lastCheckedAt: nil, now: refNow),
+              "UpdateCheck.shouldThrottle false for nil")
+        check(UpdateCheck.shouldThrottle(lastCheckedAt: refNow.addingTimeInterval(-3600), now: refNow),
+              "UpdateCheck.shouldThrottle true within 24h")
+        check(!UpdateCheck.shouldThrottle(lastCheckedAt: refNow.addingTimeInterval(-90_000), now: refNow),
+              "UpdateCheck.shouldThrottle false after 24h")
+        check(UpdateCheck.shouldThrottle(lastCheckedAt: refNow.addingTimeInterval(600), now: refNow),
+              "UpdateCheck.shouldThrottle true for future timestamp")
+
+        // 18.3 FrameCachePolicy.isUsable
+        let cacheRect = CGRect(x: 100, y: 100, width: 800, height: 600)
+        check(FrameCachePolicy.isUsable(
+            cachedPID: 42, cachedWindowID: 99, cachedBounds: cacheRect, capturedAt: 10.0,
+            targetPID: 42, targetWindowID: 99, targetBounds: CGRect(x: 101.5, y: 98.5, width: 801.0, height: 599.0),
+            now: 10.40
+        ), "FrameCachePolicy.isUsable true for matching PID/windowID/bounds within 0.55s")
+        check(!FrameCachePolicy.isUsable(
+            cachedPID: 42, cachedWindowID: 99, cachedBounds: cacheRect, capturedAt: 10.0,
+            targetPID: 42, targetWindowID: 99, targetBounds: cacheRect, now: 10.56
+        ), "FrameCachePolicy.isUsable false when stale > 0.55s")
+        check(!FrameCachePolicy.isUsable(
+            cachedPID: 42, cachedWindowID: 99, cachedBounds: cacheRect, capturedAt: 10.0,
+            targetPID: 43, targetWindowID: 99, targetBounds: cacheRect, now: 10.1
+        ), "FrameCachePolicy.isUsable false on PID mismatch")
+        check(!FrameCachePolicy.isUsable(
+            cachedPID: 42, cachedWindowID: 99, cachedBounds: cacheRect, capturedAt: 10.0,
+            targetPID: 42, targetWindowID: 100, targetBounds: cacheRect, now: 10.1
+        ), "FrameCachePolicy.isUsable false on windowID mismatch")
+        check(!FrameCachePolicy.isUsable(
+            cachedPID: 42, cachedWindowID: 99, cachedBounds: cacheRect, capturedAt: 10.0,
+            targetPID: 42, targetWindowID: 99, targetBounds: CGRect(x: 103.0, y: 100, width: 800, height: 600),
+            now: 10.1
+        ), "FrameCachePolicy.isUsable false on bounds drift > 2.0pt")
+        check(!FrameCachePolicy.isUsable(
+            cachedPID: 42, cachedWindowID: 99, cachedBounds: cacheRect, capturedAt: 10.5,
+            targetPID: 42, targetWindowID: 99, targetBounds: cacheRect, now: 10.1
+        ), "FrameCachePolicy.isUsable false on negative age")
+        check(!FrameCachePolicy.isUsable(
+            cachedPID: 42, cachedWindowID: 99, cachedBounds: cacheRect, capturedAt: .nan,
+            targetPID: 42, targetWindowID: 99, targetBounds: cacheRect, now: 10.1
+        ) && !FrameCachePolicy.isUsable(
+            cachedPID: 42, cachedWindowID: 99, cachedBounds: cacheRect, capturedAt: 10.0,
+            targetPID: 42, targetWindowID: 99, targetBounds: cacheRect, now: .infinity
+        ), "FrameCachePolicy.isUsable false on NaN/Inf timestamps")
+
+        // 18.4 AnnotationDrawGeometry, ScreenAnnotationItem, AnnotationSpec
+        let screenBounds = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let explicitPts = AnnotationDrawGeometry.arrowEndpoints(
+            target: CGRect(x: 400, y: 400, width: 60, height: 30),
+            explicitFrom: CGPoint(x: -50, y: 900),
+            explicitTo: CGPoint(x: 1100, y: -20),
+            bounds: screenBounds
+        )
+        check(screenBounds.contains(explicitPts.from) && screenBounds.contains(explicitPts.to) &&
+              explicitPts.from.x >= 8 && explicitPts.to.x <= 992,
+              "AnnotationDrawGeometry clamps explicit endpoints inside screen bounds")
+        let tinyExplicit = AnnotationDrawGeometry.arrowEndpoints(
+            target: CGRect(x: 400, y: 400, width: 60, height: 30),
+            explicitFrom: CGPoint(x: 430, y: 415),
+            explicitTo: CGPoint(x: 433, y: 417),
+            bounds: screenBounds
+        )
+        check(hypot(tinyExplicit.to.x - tinyExplicit.from.x, tinyExplicit.to.y - tinyExplicit.from.y) >= 20,
+              "AnnotationDrawGeometry falls back to auto arrow when explicit endpoints are < 8pt apart")
+        // Verify auto open-space arrow across left, right, top, and bottom screen edges (Cocoa Y-up)
+        let edgeTargets: [(String, CGRect)] = [
+            ("left-edge", CGRect(x: 10, y: 380, width: 40, height: 30)),
+            ("right-edge", CGRect(x: 940, y: 380, width: 40, height: 30)),
+            ("bottom-edge", CGRect(x: 480, y: 10, width: 40, height: 30)),
+            ("top-edge", CGRect(x: 480, y: 750, width: 40, height: 30))
+        ]
+        for (edgeName, tRect) in edgeTargets {
+            let ep = AnnotationDrawGeometry.arrowEndpoints(
+                target: tRect, explicitFrom: nil, explicitTo: nil, bounds: screenBounds
+            )
+            let onEdgeOffset =
+                abs(ep.to.x - (tRect.minX - 4)) < 1.5 ||
+                abs(ep.to.x - (tRect.maxX + 4)) < 1.5 ||
+                abs(ep.to.y - (tRect.minY - 4)) < 1.5 ||
+                abs(ep.to.y - (tRect.maxY + 4)) < 1.5
+            check(screenBounds.contains(ep.from) && screenBounds.contains(ep.to) && onEdgeOffset,
+                  "AnnotationDrawGeometry auto arrow lands 4pt outside target and inside bounds (\(edgeName))")
+        }
+        let legacySpec = try! JSONDecoder().decode(
+            Helium.AnnotationSpec.self,
+            from: #"{"x":100,"y":200,"w":80,"h":40,"label":"按钮","shape":"box"}"#.data(using: .utf8)!
+        )
+        check(legacySpec.x == 100 && legacySpec.y == 200 && legacySpec.fromX == nil && legacySpec.fromY == nil,
+              "AnnotationSpec decodes legacy JSON without fromX/fromY")
+        let arrowSpec = try! JSONDecoder().decode(
+            Helium.AnnotationSpec.self,
+            from: #"{"x":500,"y":300,"w":60,"h":30,"label":"这里","shape":"arrow","fromX":300,"fromY":200}"#.data(using: .utf8)!
+        )
+        check(arrowSpec.shape == "arrow" && arrowSpec.fromX == 300 && arrowSpec.fromY == 200,
+              "AnnotationSpec decodes extended JSON with fromX/fromY")
+        let arrowItem = ScreenAnnotationItem(
+            rect: CGRect(x: 100, y: 100, width: 50, height: 30),
+            label: "指这里",
+            shape: "arrow",
+            fromPoint: CGPoint(x: 40, y: 40),
+            toPoint: CGPoint(x: 96, y: 115)
+        )
+        check(arrowItem.shape == "arrow" && !arrowItem.circle && arrowItem.fromPoint == CGPoint(x: 40, y: 40),
+              "ScreenAnnotationItem preserves shape and explicit points")
+
         print("P3 checks",checks)
     }
 }

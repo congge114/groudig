@@ -141,7 +141,12 @@ final class Session:ObservableObject {
     @Published var requesting=false
     @Published var thinking=false
     @Published var appBusy=false
-    @Published var heReady=false {didSet {syncWatch()}}
+    @Published var heReady=false {
+        didSet {
+            syncWatch()
+            AppReadinessRecord.write(AppReadinessRecord.current(heReady:heReady))
+        }
+    }
     @Published var connecting=false
     @Published var denied=false
     @Published var heStatus="未连接"
@@ -1645,6 +1650,7 @@ final class Session:ObservableObject {
         ScreenAnnotator.shared.clearAnnotations()
         ScreenAnnotator.shared.clearDragTrail()
         ScreenAnnotator.shared.clearTargetHalos()
+        WindowFrameCache.shared.invalidate(reason:"emergencyStop")
         GlobalHotkeys.shared.setAutomating(false)
         resetDraft()
         instantState.clear()
@@ -1824,6 +1830,7 @@ final class Session:ObservableObject {
                 if let visual {withdrawPreview(visual);visual.cancel()}
                 candidate?.request.cancel()
                 if let blocked=PrivacyShield.shared.blockReason(app:app,windowTitle:Self.activeWindowTitle(for:app)) {
+                    WindowFrameCache.shared.invalidate(reason:"privacy")
                     self.log("隐私保护已拦截本地直达操作","lock.shield.fill")
                     self.status=blocked
                     self.reply(blocked)
@@ -1835,6 +1842,7 @@ final class Session:ObservableObject {
                         try Task.checkCancellation()
                         guard self.turn==id else {return}
                         if let blocked=PrivacyShield.shared.blockReason(app:snap.app ?? app,windowTitle:snap.windowTitle) {
+                            WindowFrameCache.shared.invalidate(reason:"privacy")
                             self.log("隐私保护已拦截敏感窗口","lock.shield.fill")
                             self.status=blocked
                             self.reply(blocked)
@@ -1846,6 +1854,7 @@ final class Session:ObservableObject {
                     } catch {
                         // Fail closed on any privacy/security block; allow fullscreen or non-privacy preview miss to fall back.
                         if let blocked=PrivacyShield.shared.blockReason(app:app,windowTitle:Self.activeWindowTitle(for:app)) {
+                            WindowFrameCache.shared.invalidate(reason:"privacy")
                             self.log("隐私保护已拦截本地直达操作","lock.shield.fill")
                             self.status=blocked
                             self.reply(blocked)
@@ -2388,7 +2397,7 @@ final class Session:ObservableObject {
             }
         }
     }
-    func quit(){stopOutcomeWatch();watchSuspended=true;syncWatch();cancelWhisperDownload();stopResearch();VoiceSpeaker.shared.stop();if TeachCoach.shared.active {TeachCoach.shared.stop(reason:"")};ScreenAnnotator.shared.clearAnnotations();ScreenAnnotator.shared.clearTargetHalos();GlobalHotkeys.shared.setAutomating(false);pressing?.cancel();serial+=1;turn+=1;microphone?.stop();resetDraft();instantState.clear();pendingActionClock=nil;clickClient?.close();speculative?.close();link?.close()}
+    func quit(){stopOutcomeWatch();watchSuspended=true;syncWatch();cancelWhisperDownload();stopResearch();VoiceSpeaker.shared.stop();if TeachCoach.shared.active {TeachCoach.shared.stop(reason:"")};ScreenAnnotator.shared.clearAnnotations();ScreenAnnotator.shared.clearTargetHalos();WindowFrameCache.shared.invalidate(reason:"quit");GlobalHotkeys.shared.setAutomating(false);pressing?.cancel();serial+=1;turn+=1;microphone?.stop();resetDraft();instantState.clear();pendingActionClock=nil;clickClient?.close();speculative?.close();link?.close()}
     func cancel(){
         stopOutcomeWatch()
         stopResearch()
@@ -2397,6 +2406,7 @@ final class Session:ObservableObject {
         ScreenAnnotator.shared.clearAnnotations()
         ScreenAnnotator.shared.clearDragTrail()
         ScreenAnnotator.shared.clearTargetHalos()
+        WindowFrameCache.shared.invalidate(reason:"cancel")
         GlobalHotkeys.shared.setAutomating(false)
         pausedTask=nil;steeringPaused=false
         activeGoal="";activeProgress=[];activeTaskOnScreen=false;activeTaskApp=nil;activeSteering=nil

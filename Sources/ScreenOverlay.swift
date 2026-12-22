@@ -21,11 +21,135 @@ struct TargetHaloItem: Identifiable {
     let label: String
 }
 
+enum AnnotationDrawGeometry {
+    static let defaultShaftLength: CGFloat = 86
+    static let targetEdgePadding: CGFloat = 4
+    static let minExplicitDistance: CGFloat = 8
+    static let boundsInset: CGFloat = 8
+
+    /// Computes start (`from`) and end (`to`) endpoints in Cocoa screen coordinates (Y-up).
+    /// - When both `explicitFrom` and `explicitTo` are provided and distinct (`hypot >= 8`),
+    ///   clamps both inside `bounds.insetBy(dx: 8, dy: 8)` (when `bounds` is wide enough).
+    /// - Otherwise selects an open-space direction (checking left, top, right, bottom in order
+    ///   and picking the direction with the most room inside `bounds`) so `to` lands 4 pt outside
+    ///   the corresponding edge of `target` and `from` sits ~86 pt away without clipping off-screen.
+    static func arrowEndpoints(
+        target: CGRect,
+        explicitFrom: CGPoint?,
+        explicitTo: CGPoint?,
+        bounds: CGRect
+    ) -> (from: CGPoint, to: CGPoint) {
+        let rect = target.standardized
+        let frame = bounds.standardized
+        let safe: CGRect
+        if frame.width > boundsInset * 2 && frame.height > boundsInset * 2 {
+            safe = frame.insetBy(dx: boundsInset, dy: boundsInset)
+        } else if !frame.isEmpty {
+            safe = frame
+        } else {
+            safe = CGRect(x: -1_000_000, y: -1_000_000, width: 2_000_000, height: 2_000_000)
+        }
+
+        func clamp(_ point: CGPoint) -> CGPoint {
+            CGPoint(
+                x: min(max(point.x, safe.minX), safe.maxX),
+                y: min(max(point.y, safe.minY), safe.maxY)
+            )
+        }
+
+        if let explicitFrom, let explicitTo,
+           explicitFrom.x.isFinite, explicitFrom.y.isFinite,
+           explicitTo.x.isFinite, explicitTo.y.isFinite {
+            let dist = hypot(explicitTo.x - explicitFrom.x, explicitTo.y - explicitFrom.y)
+            if dist >= minExplicitDistance {
+                return (from: clamp(explicitFrom), to: clamp(explicitTo))
+            }
+        }
+
+        struct Candidate {
+            let room: CGFloat
+            let from: CGPoint
+            let to: CGPoint
+        }
+
+        let pad = targetEdgePadding
+        let shaft = defaultShaftLength
+        // Cocoa coordinates: +X is right, +Y is UP (maxY is top, minY is bottom).
+        let candidates: [Candidate] = [
+            // 1. Left
+            Candidate(
+                room: rect.minX - safe.minX,
+                from: CGPoint(x: rect.minX - pad - shaft, y: rect.midY),
+                to: CGPoint(x: rect.minX - pad, y: rect.midY)
+            ),
+            // 2. Top
+            Candidate(
+                room: safe.maxY - rect.maxY,
+                from: CGPoint(x: rect.midX, y: rect.maxY + pad + shaft),
+                to: CGPoint(x: rect.midX, y: rect.maxY + pad)
+            ),
+            // 3. Right
+            Candidate(
+                room: safe.maxX - rect.maxX,
+                from: CGPoint(x: rect.maxX + pad + shaft, y: rect.midY),
+                to: CGPoint(x: rect.maxX + pad, y: rect.midY)
+            ),
+            // 4. Bottom
+            Candidate(
+                room: rect.minY - safe.minY,
+                from: CGPoint(x: rect.midX, y: rect.minY - pad - shaft),
+                to: CGPoint(x: rect.midX, y: rect.minY - pad)
+            )
+        ]
+
+        var best = candidates[0]
+        for candidate in candidates.dropFirst() where candidate.room > best.room {
+            best = candidate
+        }
+        return (from: clamp(best.from), to: clamp(best.to))
+    }
+}
+
 struct ScreenAnnotationItem: Identifiable, Equatable {
     let id = UUID()
     let rect: CGRect // Cocoa screen coordinates
     let label: String
     let circle: Bool
+    let shape: String // "box", "circle", "arrow", "line"
+    let fromPoint: CGPoint? // Optional explicit tail/start in Cocoa screen coordinates
+    let toPoint: CGPoint? // Optional explicit tip/end in Cocoa screen coordinates
+
+    init(
+        rect: CGRect,
+        label: String,
+        circle: Bool,
+        fromPoint: CGPoint? = nil,
+        toPoint: CGPoint? = nil
+    ) {
+        self.rect = rect
+        self.label = label
+        self.circle = circle
+        self.shape = circle ? "circle" : "box"
+        self.fromPoint = fromPoint
+        self.toPoint = toPoint
+    }
+
+    init(
+        rect: CGRect,
+        label: String,
+        shape: String = "box",
+        fromPoint: CGPoint? = nil,
+        toPoint: CGPoint? = nil
+    ) {
+        let normalized = shape.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolved = normalized.isEmpty ? "box" : normalized
+        self.rect = rect
+        self.label = label
+        self.circle = (resolved == "circle")
+        self.shape = resolved
+        self.fromPoint = fromPoint
+        self.toPoint = toPoint
+    }
 }
 
 private struct RippleItem: Identifiable {
@@ -84,54 +208,71 @@ private struct OverlayCanvasView: View {
         ZStack(alignment: .topLeading) {
             Color.clear
             ForEach(state.annotations) { item in
-                let r = localRect(item.rect)
-                let labelAbove = r.minY > 44
-                ZStack(alignment: .topLeading) {
-                    if item.circle {
-                        let d = max(r.width, r.height)
-                        Circle()
-                            .fill(Color.cyan.opacity(0.14))
-                            .overlay(
-                                Circle()
-                                    .stroke(
-                                        LinearGradient(colors: [Color.cyan, Color.blue], startPoint: .topLeading, endPoint: .bottomTrailing),
-                                        lineWidth: state.pulse ? 3.2 : 2.2
-                                    )
-                            )
-                            .shadow(color: Color.cyan.opacity(0.65), radius: state.pulse ? 10 : 4)
-                            .frame(width: d, height: d)
-                            .position(x: r.midX, y: r.midY)
-                    } else {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.cyan.opacity(0.12))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .stroke(
-                                        LinearGradient(colors: [Color.cyan, Color.blue], startPoint: .topLeading, endPoint: .bottomTrailing),
-                                        lineWidth: state.pulse ? 3.2 : 2.2
-                                    )
-                            )
-                            .shadow(color: Color.cyan.opacity(0.6), radius: state.pulse ? 10 : 4)
-                            .frame(width: r.width, height: r.height)
-                            .position(x: r.midX, y: r.midY)
-                    }
+                if item.shape == "arrow" || item.shape == "line" {
+                    let endpoints = AnnotationDrawGeometry.arrowEndpoints(
+                        target: item.rect,
+                        explicitFrom: item.fromPoint,
+                        explicitTo: item.toPoint,
+                        bounds: state.screenFrame
+                    )
+                    GuideVectorAnnotationView(
+                        from: localPoint(endpoints.from),
+                        to: localPoint(endpoints.to),
+                        label: item.label,
+                        isArrow: item.shape == "arrow",
+                        pulse: state.pulse,
+                        canvasSize: state.screenFrame.size
+                    )
+                } else {
+                    let r = localRect(item.rect)
+                    let labelAbove = r.minY > 44
+                    ZStack(alignment: .topLeading) {
+                        if item.circle || item.shape == "circle" {
+                            let d = max(r.width, r.height)
+                            Circle()
+                                .fill(Color.cyan.opacity(0.14))
+                                .overlay(
+                                    Circle()
+                                        .stroke(
+                                            LinearGradient(colors: [Color.cyan, Color.blue], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                            lineWidth: state.pulse ? 3.2 : 2.2
+                                        )
+                                )
+                                .shadow(color: Color.cyan.opacity(0.65), radius: state.pulse ? 10 : 4)
+                                .frame(width: d, height: d)
+                                .position(x: r.midX, y: r.midY)
+                        } else {
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(Color.cyan.opacity(0.12))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(
+                                            LinearGradient(colors: [Color.cyan, Color.blue], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                            lineWidth: state.pulse ? 3.2 : 2.2
+                                        )
+                                )
+                                .shadow(color: Color.cyan.opacity(0.6), radius: state.pulse ? 10 : 4)
+                                .frame(width: r.width, height: r.height)
+                                .position(x: r.midX, y: r.midY)
+                        }
 
-                    if !item.label.isEmpty {
-                        Text(item.label)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule()
-                                    .fill(Color(red: 0.07, green: 0.14, blue: 0.28).opacity(0.92))
-                                    .overlay(Capsule().strokeBorder(Color.cyan.opacity(0.85), lineWidth: 1.1))
-                            )
-                            .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
-                            .position(
-                                x: min(max(r.midX, 90), max(90, state.screenFrame.width - 90)),
-                                y: labelAbove ? r.minY - 22 : r.maxY + 22
-                            )
+                        if !item.label.isEmpty {
+                            Text(item.label)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.07, green: 0.14, blue: 0.28).opacity(0.92))
+                                        .overlay(Capsule().strokeBorder(Color.cyan.opacity(0.85), lineWidth: 1.1))
+                                )
+                                .shadow(color: .black.opacity(0.35), radius: 6, y: 2)
+                                .position(
+                                    x: min(max(r.midX, 90), max(90, state.screenFrame.width - 90)),
+                                    y: labelAbove ? r.minY - 22 : r.maxY + 22
+                                )
+                        }
                     }
                 }
             }
@@ -206,6 +347,202 @@ private struct OverlayCanvasView: View {
                 state.pulse = true
             }
         }
+    }
+}
+
+private struct GuideVectorAnnotationView: View {
+    let from: CGPoint
+    let to: CGPoint
+    let label: String
+    let isArrow: Bool
+    let pulse: Bool
+    let canvasSize: CGSize
+
+    private var gradientStart: UnitPoint {
+        UnitPoint(
+            x: min(1, max(0, from.x / max(1, canvasSize.width))),
+            y: min(1, max(0, from.y / max(1, canvasSize.height)))
+        )
+    }
+
+    private var gradientEnd: UnitPoint {
+        UnitPoint(
+            x: min(1, max(0, to.x / max(1, canvasSize.width))),
+            y: min(1, max(0, to.y / max(1, canvasSize.height)))
+        )
+    }
+
+    private var labelAnchor: CGPoint {
+        let dx = to.x - from.x
+        let dy = to.y - from.y
+        let len = max(1, hypot(dx, dy))
+        // Step slightly behind the tail along the inverse vector, then nudge clear vertically.
+        let backX = from.x - (dx / len) * 18
+        let backY = from.y - (dy / len) * 18
+        let verticalNudge: CGFloat = abs(dy) < abs(dx) * 0.45 ? (from.y > 46 ? -22 : 22) : 0
+        let rawX = backX
+        let rawY = backY + verticalNudge
+        let padX: CGFloat = min(92, max(24, canvasSize.width * 0.14))
+        let padY: CGFloat = 22
+        let clampedX = min(max(rawX, padX), max(padX, canvasSize.width - padX))
+        let clampedY = min(max(rawY, padY), max(padY, canvasSize.height - padY))
+        return CGPoint(x: clampedX, y: clampedY)
+    }
+
+    var body: some View {
+        let dx = to.x - from.x
+        let dy = to.y - from.y
+        let len = hypot(dx, dy)
+
+        ZStack(alignment: .topLeading) {
+            if isArrow {
+                // Subtle luminous pulsing tip halo ring at `to`
+                Circle()
+                    .fill(Color.cyan.opacity(pulse ? 0.18 : 0.10))
+                    .overlay(
+                        Circle()
+                            .stroke(
+                                LinearGradient(colors: [Color.cyan, Color.blue], startPoint: .topLeading, endPoint: .bottomTrailing),
+                                lineWidth: pulse ? 2.4 : 1.5
+                            )
+                    )
+                    .frame(width: pulse ? 24 : 16, height: pulse ? 24 : 16)
+                    .shadow(color: Color.cyan.opacity(0.70), radius: pulse ? 8 : 4)
+                    .position(x: to.x, y: to.y)
+
+                if len >= 2 {
+                    let mid = CGPoint(x: (from.x + to.x) * 0.5, y: (from.y + to.y) * 0.5)
+                    let rawNX = -dy / len
+                    let rawNY = dx / len
+                    // Prefer a graceful gentle upward arch for horizontal arrows.
+                    let flip: CGFloat = rawNY > 0 ? -1 : 1
+                    let nx = rawNX * flip
+                    let ny = rawNY * flip
+                    let bow = min(14.0, len * 0.10)
+                    let control = CGPoint(x: mid.x + nx * bow, y: mid.y + ny * bow)
+
+                    // Arrival tangent at t = 1 of quadratic Bezier B(t) is (to - control).
+                    let tx = to.x - control.x
+                    let ty = to.y - control.y
+                    let tLen = max(0.001, hypot(tx, ty))
+                    let ux = tx / tLen
+                    let uy = ty / tLen
+                    let px = -uy
+                    let py = ux
+
+                    let headLength: CGFloat = min(14.0, max(9.0, len * 0.28))
+                    let headHalfWidth: CGFloat = headLength * 0.48
+                    let shaftEnd = CGPoint(
+                        x: to.x - ux * (headLength * 0.72),
+                        y: to.y - uy * (headLength * 0.72)
+                    )
+                    let baseCenter = CGPoint(
+                        x: to.x - ux * headLength,
+                        y: to.y - uy * headLength
+                    )
+                    let leftWing = CGPoint(
+                        x: baseCenter.x + px * headHalfWidth,
+                        y: baseCenter.y + py * headHalfWidth
+                    )
+                    let rightWing = CGPoint(
+                        x: baseCenter.x - px * headHalfWidth,
+                        y: baseCenter.y - py * headHalfWidth
+                    )
+                    let notch = CGPoint(
+                        x: to.x - ux * (headLength * 0.78),
+                        y: to.y - uy * (headLength * 0.78)
+                    )
+
+                    // Smooth curved glowing cyan-blue shaft
+                    Path { path in
+                        path.move(to: from)
+                        path.addQuadCurve(to: shaftEnd, control: control)
+                    }
+                    .stroke(
+                        LinearGradient(
+                            colors: [Color.cyan.opacity(0.84), Color.cyan, Color.blue],
+                            startPoint: gradientStart,
+                            endPoint: gradientEnd
+                        ),
+                        style: StrokeStyle(lineWidth: 3.2, lineCap: .round, lineJoin: .round)
+                    )
+                    .shadow(color: Color.cyan.opacity(0.68), radius: 6, y: 1)
+
+                    // Filled triangular arrowhead aligned along arrival tangent
+                    Path { path in
+                        path.move(to: to)
+                        path.addLine(to: leftWing)
+                        path.addLine(to: notch)
+                        path.addLine(to: rightWing)
+                        path.closeSubpath()
+                    }
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.cyan, Color.blue],
+                            startPoint: gradientStart,
+                            endPoint: gradientEnd
+                        )
+                    )
+                    .shadow(color: Color.cyan.opacity(0.78), radius: 6, y: 1)
+                }
+            } else {
+                // Clean glowing connector line with rounded end dots
+                Path { path in
+                    path.move(to: from)
+                    path.addLine(to: to)
+                }
+                .stroke(
+                    LinearGradient(
+                        colors: [Color.cyan, Color.blue],
+                        startPoint: gradientStart,
+                        endPoint: gradientEnd
+                    ),
+                    style: StrokeStyle(lineWidth: 3.0, lineCap: .round, lineJoin: .round)
+                )
+                .shadow(color: Color.cyan.opacity(0.65), radius: 6, y: 1)
+
+                ForEach([0, 1], id: \.self) { idx in
+                    let pt = idx == 0 ? from : to
+                    Circle()
+                        .fill(Color.white.opacity(0.92))
+                        .overlay(
+                            Circle()
+                                .stroke(idx == 0 ? Color.cyan : Color.blue, lineWidth: 2.0)
+                        )
+                        .frame(width: 8.5, height: 8.5)
+                        .shadow(color: Color.cyan.opacity(0.75), radius: 5)
+                        .position(x: pt.x, y: pt.y)
+                }
+            }
+
+            if !label.isEmpty {
+                let anchor = labelAnchor
+                Text(label)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(
+                        Capsule()
+                            .fill(Color(red: 0.08, green: 0.11, blue: 0.17).opacity(0.88))
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(
+                                        LinearGradient(
+                                            colors: [Color.cyan.opacity(0.85), Color.blue.opacity(0.65)],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        ),
+                                        lineWidth: 1.0
+                                    )
+                            )
+                    )
+                    .shadow(color: .black.opacity(0.38), radius: 6, y: 2)
+                    .position(x: anchor.x, y: anchor.y)
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -499,12 +836,17 @@ final class ScreenAnnotator: NSPanel {
     func showAnnotations(_ items: [ScreenAnnotationItem], duration: Double = 9.0) {
         clearTask?.cancel()
         clearTask = nil
-        syncScreen()
+        if let first = items.first {
+            syncScreen(containing: first.rect)
+        } else {
+            syncScreen()
+        }
         state.annotations = items
         guard !items.isEmpty else {
             hideIfIdle()
             return
         }
+        ignoresMouseEvents = true
         orderFrontRegardless()
         if duration > 0 {
             clearTask = Task { @MainActor [weak self] in

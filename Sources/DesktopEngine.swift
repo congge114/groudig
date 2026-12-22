@@ -587,6 +587,7 @@ final class DesktopEngine {
                 let preWinTitle = w.title ?? ""
                 if let blocked = PrivacyShield.shared.blockReason(app: app, windowTitle: preWinTitle)
                     ?? PrivacyShield.shared.blockReason(app: app, windowTitle: preAXTitle) {
+                    WindowFrameCache.shared.invalidate(reason: "privacy")
                     throw Problem(windowOnly ? "窗口已变化或受隐私保护" : blocked)
                 }
                 if windowOnly {
@@ -605,20 +606,56 @@ final class DesktopEngine {
                 let originalTitle = preAXTitle.isEmpty ? preWinTitle : preAXTitle
                 let readWithMask: @MainActor () async throws -> (image: CGImage, maskedRects: [CGRect]) = { [weak self] in
                     guard let self, !app.isTerminated, !app.isHidden,
-                          let row = self.windowInfo(w.windowID, pid:pid), row.rect == w.frame,
-                          PrivacyShield.shared.blockReason(app:app,windowTitle:row.title) == nil,
-                          PrivacyShield.shared.blockReason(app:app,windowTitle:self.attr(axWin,kAXTitleAttribute) as? String ?? "") == nil
-                    else {throw Problem("目标窗口已变化或受隐私保护")}
-                    let image = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
+                          let row = self.windowInfo(w.windowID, pid: pid), row.rect == w.frame else {
+                        throw Problem("目标窗口已变化或受隐私保护")
+                    }
+                    let currentAXTitle = self.attr(axWin, kAXTitleAttribute) as? String ?? ""
+                    if PrivacyShield.shared.blockReason(app: app, windowTitle: row.title) != nil
+                        || PrivacyShield.shared.blockReason(app: app, windowTitle: currentAXTitle) != nil
+                        || PrivacyShield.shared.blockReason(app: app, windowTitle: originalTitle) != nil {
+                        WindowFrameCache.shared.invalidate(reason: "privacy")
+                        throw Problem("目标窗口已变化或受隐私保护")
+                    }
+                    if let cachedImage = WindowFrameCache.shared.freshFrame(pid: pid, windowID: w.windowID, bounds: w.frame) {
+                        do {
+                            let masked = try self.applySecureFieldMask(
+                                to: cachedImage,
+                                app: app,
+                                window: axWin,
+                                windowID: w.windowID,
+                                captureBounds: w.frame,
+                                isFullScreen: false
+                            )
+                            if !masked.maskedRects.isEmpty {
+                                WindowFrameCache.shared.invalidate(reason: "secure-field")
+                            }
+                            return masked
+                        } catch {
+                            WindowFrameCache.shared.invalidate(reason: "secure-field")
+                            throw error
+                        }
+                    }
+                    let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
                     try Task.checkCancellation()
-                    return try self.applySecureFieldMask(
-                        to: image,
-                        app: app,
-                        window: axWin,
-                        windowID: w.windowID,
-                        captureBounds: w.frame,
-                        isFullScreen: false
-                    )
+                    do {
+                        let masked = try self.applySecureFieldMask(
+                            to: image,
+                            app: app,
+                            window: axWin,
+                            windowID: w.windowID,
+                            captureBounds: w.frame,
+                            isFullScreen: false
+                        )
+                        if !masked.maskedRects.isEmpty {
+                            WindowFrameCache.shared.invalidate(reason: "secure-field")
+                        } else if PrivacyShield.shared.blockReason(app: app, windowTitle: originalTitle) == nil {
+                            WindowFrameCache.shared.warm(window: w, pid: pid, width: config.width, height: config.height)
+                        }
+                        return masked
+                    } catch {
+                        WindowFrameCache.shared.invalidate(reason: "secure-field")
+                        throw error
+                    }
                 }
                 let read: @MainActor () async throws -> CGImage = {
                     try await readWithMask().image
@@ -628,18 +665,25 @@ final class DesktopEngine {
                 if let sample, !sample.wasMasked, sample.pid == pid, sample.windowID == w.windowID, sample.bounds == w.frame,
                    sample.title == originalTitle, now()-sample.captured < 0.25,
                    sample.image.width == config.width, sample.image.height == config.height {
-                    let rechecked = try applySecureFieldMask(
-                        to: sample.image,
-                        app: app,
-                        window: axWin,
-                        windowID: w.windowID,
-                        captureBounds: w.frame,
-                        isFullScreen: false
-                    )
+                    let rechecked: (image: CGImage, maskedRects: [CGRect])
+                    do {
+                        rechecked = try applySecureFieldMask(
+                            to: sample.image,
+                            app: app,
+                            window: axWin,
+                            windowID: w.windowID,
+                            captureBounds: w.frame,
+                            isFullScreen: false
+                        )
+                    } catch {
+                        WindowFrameCache.shared.invalidate(reason: "secure-field")
+                        throw error
+                    }
                     if rechecked.maskedRects.isEmpty {
                         finalShot = rechecked.image
                         maskedRects = []
                     } else {
+                        WindowFrameCache.shared.invalidate(reason: "secure-field")
                         // A password field appeared since the cached sample was taken; capture fresh.
                         let fresh = try await readWithMask()
                         finalShot = fresh.image
@@ -653,6 +697,7 @@ final class DesktopEngine {
                 try Task.checkCancellation()
                 let title = (attr(axWin, kAXTitleAttribute) as? String) ?? w.title ?? ""
                 guard PrivacyShield.shared.blockReason(app:app,windowTitle:title) == nil else {
+                    WindowFrameCache.shared.invalidate(reason: "privacy")
                     throw Problem("当前窗口受隐私保护")
                 }
                 let (data, mime) = try encodeImage(finalShot)

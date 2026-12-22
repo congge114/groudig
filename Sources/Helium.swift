@@ -443,6 +443,28 @@ extension Helium {
         let h: Int?
         let label: String?
         let shape: String?
+        let fromX: Int?
+        let fromY: Int?
+
+        init(
+            x: Int,
+            y: Int,
+            w: Int? = nil,
+            h: Int? = nil,
+            label: String? = nil,
+            shape: String? = nil,
+            fromX: Int? = nil,
+            fromY: Int? = nil
+        ) {
+            self.x = x
+            self.y = y
+            self.w = w
+            self.h = h
+            self.label = label
+            self.shape = shape
+            self.fromX = fromX
+            self.fromY = fromY
+        }
     }
     struct WatchSpec: Equatable, Sendable {
         static let defaultSeconds: Double = 18

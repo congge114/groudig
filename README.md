@@ -1,14 +1,17 @@
 # Groudig
 
-**Groudig** 是一个面向 Apple Silicon macOS 的轻量原生中文语音 + 视觉桌面操控助手（纯 Swift / AppKit / SwiftUI），核心交互对标 OpenAI Skydive：通过本机离线双引擎语音识别（Vosk + Whisper）与 `agy acp`（Gemini Helium），在不抢占用户真实鼠标的前提下完成跨应用多步操控、屏幕高亮陪跑教学与实时打断纠偏。
+> **专为 Google Antigravity（`agy`）生态打造**：Groudig 是专门为 `agy` 设计的 Apple Silicon macOS 原生中文语音 + 视觉桌面操控助手。应用原生基于本机 `agy acp`（Gemini Helium Low）深度集成与端到端延迟优化，**无需额外配置 API Key**，直接使用你的本机 `agy` 登录态（使用前请先在本机安装并登录 `~/.local/bin/agy`）。
+
+**Groudig** 采用纯 Swift / AppKit / SwiftUI 编写，核心交互对标 OpenAI Skydive：通过本机离线双引擎语音识别（Vosk + Whisper）与 `agy acp`（Gemini Helium），在不抢占用户真实鼠标的前提下完成跨应用多步操控、屏幕高亮陪跑教学与实时打断纠偏。
 
 ## 核心特性
 
-- **首击与 He 思考延迟优化**：ACP 会话支持空闲静默刷新（避免多图上下文累积拖慢后续推理）、界面任务首轮直带前台窗口截图、精简提示词与 1024/1280 送图压缩；常见滚动/续滚、缩放、低风险通用快捷键、浏览器标签导航与常用文件夹打开走 1ms 本地直达指令（`InstantCommands`），零模型调用即刻响应。
+- **首击与 He 思考延迟优化 & 轻量 `SCStream` 帧缓存**：ACP 会话支持空闲静默刷新（避免多图上下文累积拖慢后续推理）、界面任务首轮直带前台窗口截图、精简提示词与 1024/1280 送图压缩；新增 `WindowFrameCache` 轻量内存 `SCStream` 窗口帧缓存（~4 fps、12 秒空闲自动停止、遇隐私窗口或密码框即时作废），进一步压缩重复截屏耗时；常见滚动/续滚、缩放、低风险通用快捷键、浏览器标签导航与常用文件夹打开走 1ms 本地直达指令（`InstantCommands`），零模型调用即刻响应。
 - **Freefall / Skydive 交互与 UI 升级**：
-  - **四档执行模式（`ExecutionMode`）**：支持「后台静默」「预演确认」「纯指路教学」「接管执行」一键切换。
+  - **四档执行模式（`ExecutionMode`）**：支持「后台静默」「预演确认」「纯指路教学」「接管执行」一键切换；纯指路教学与屏幕标注支持自动/指定起点**箭头与连线标注（`arrow` / `line`）**，智能避让屏幕边缘清晰指向目标控件。
   - **五态 60/120fps 流体光球 & 固定胶囊**：空闲 / 聆听 / 思考 / 执行 / 提示五态 GPU 平滑过渡，说话随音量实时增亮；执行中浮窗提供一键红色急停，底部状态胶囊恒定宽度不跳动。
   - **纯黑 Skydive 字幕 & 操作抽屉**：纯黑高对比度浮动字幕，支持 Markdown 代码块卡片一键复制与上下文快捷操作胶囊；内置最近 10 条记录抽屉（`HistoryDrawer`）与目标控件微高亮（Target Halo）。
+  - **首次启动权限引导、权限快照与自动检查更新**：新增分步式权限引导窗口（`OnboardingView`），并在启动与权限变化时写入隐私精简的 `readiness.json` 权限快照（`AppReadiness`，供 `--doctor` 独立展示 `Groudig.app` 自身 TCC 状态）；内置 `UpdateCheck` 每日静默检查 GitHub Releases 新版本，也可从菜单手动检查更新。
 - **独立蓝色虚拟光标（零真实鼠标干扰）**：普通鼠标动作使用进程直达事件（`CGEvent.postToPid`）执行点击、右键、双击/三击、修饰键点击、悬停、拖拽、四向滚动与后台菜单栏操作；内置 Skydive 风格弧线出舱、发光尾迹、多步呼吸悬停与空闲自动归巢，支持慢速跟随 / 标准 / 极速三档速度。
 - **高精度视觉定位、256×160 `FrameGate` 与遇阻换路自愈**：离屏截图叠加 Set-of-Mark（SoM）编号角标与 `0..1000` 坐标微标尺，支持 `zoom` 局部高清放大重瞄与操作前后 128×128 彩色帧差 + 256×160 粘性基线 `FrameGate` 细粒度变动检测；内置遇阻换路多策略自愈（`FallbackStrategy`）、按应用持久化操作备注（`AppNotesStore`）、安全常用文件夹打开与自主后续盯屏（`OutcomeWatcher`），防止发送/提交类操作静默失败。窗口定位依赖 macOS 非公开符号 `CGEventSetWindowLocation`，部分应用可能忽略定向事件。
 - **多步跨应用闭环 + 实时插话纠偏（Live Steering）**：最多 12 步跨应用连续执行；支持流式行指令解析与防漂移护栏（`StreamGuard`）；任务途中开口说话或按 `⌘⇧K` 立刻冻结当前步骤、通过 `session/cancel` 与热备 ACP 会话零等待响应插话、纠偏或续跑。
@@ -91,8 +94,8 @@ open ./Groudig.app
 ## 目录结构
 
 - `Sources/`：全部原生 Swift 源码
-  - `App.swift` / `VoiceStrip.swift` / `VoiceOrb.swift` / `HexFlight.swift` / `LiveLyrics.swift` / `HistoryDrawer.swift` / `ExecutionMode.swift` / `PermissionGuide.swift`：CLI 入口、四档执行模式、五态流体光球与顶栏浮窗、纯黑 Skydive 字幕与代码卡、最近 10 条记录抽屉、Dock 曲线进出场动画与权限引导
-  - `DesktopEngine.swift` / `ActionPointer.swift` / `ScreenOverlay.swift` / `VisualGrounding.swift` / `SecureFieldMask.swift` / `ScreenWatch.swift`：独立蓝色虚拟光标、Target Halo、多屏键鼠与菜单栏原语、SoM 标注/放大重瞄/256×160 `FrameGate`、密码框全黑遮罩与自动看屏
+  - `App.swift` / `VoiceStrip.swift` / `VoiceOrb.swift` / `HexFlight.swift` / `LiveLyrics.swift` / `HistoryDrawer.swift` / `ExecutionMode.swift` / `PermissionGuide.swift` / `OnboardingView.swift` / `AppReadiness.swift` / `UpdateCheck.swift`：CLI 入口、四档执行模式、五态流体光球与顶栏浮窗、纯黑 Skydive 字幕与代码卡、最近 10 条记录抽屉、Dock 曲线进出场动画、分步权限引导与 `readiness.json` 快照、GitHub Release 自动检查更新
+  - `DesktopEngine.swift` / `WindowFrameCache.swift` / `ActionPointer.swift` / `ScreenOverlay.swift` / `VisualGrounding.swift` / `SecureFieldMask.swift` / `ScreenWatch.swift`：独立蓝色虚拟光标、Target Halo 与箭头/连线标注、轻量 `SCStream` 窗口帧缓存、多屏键鼠与菜单栏原语、SoM 标注/放大重瞄/256×160 `FrameGate`、密码框全黑遮罩与自动看屏
   - `Session.swift` / `Helium.swift` / `StreamActions.swift` / `InstantCommands.swift` / `NextStepPlan.swift` / `FallbackStrategy.swift` / `OutcomeWatcher.swift` / `AppNotes.swift`：首击抢跑与并行后续规划、ACP 会话静默刷新与流式行解析、1ms 本地直达指令、遇阻换路自愈、发送/提交自主盯屏与应用备注
   - `Speech.swift` / `VoiceUpgrade.swift` / `WebSearch.swift` / `WebReader.swift`：双引擎语音识别、自然 TTS 与 Barge-In、网页搜索与阅读器
   - `InterfaceMemory.swift` / `TeachCoach.swift` / `PrivacyAndMemory.swift`：操作经验路线、分步陪跑教学引擎、隐私防截屏护栏、操作流水撤销与跨会话记忆

@@ -456,7 +456,21 @@ final class VoiceStrip:NSPanel {
                 nx=item.x; ny=item.y; nw=item.w ?? 96; nh=item.h ?? 44
             }
             let rect=snap.cocoaRect(normX:nx,normY:ny,normW:nw,normH:nh)
-            return ScreenAnnotationItem(rect:rect,label:item.label ?? "",circle:item.shape?.lowercased()=="circle")
+            let shape=item.shape?.trimmingCharacters(in:.whitespacesAndNewlines).lowercased() ?? "box"
+            var fromPt:CGPoint?=nil
+            var toPt:CGPoint?=nil
+            if let fx=item.fromX,let fy=item.fromY {
+                let mappedFrom=zoom?.mapToParent(localX:fx,localY:fy) ?? (fx,fy)
+                fromPt=snap.cocoaPoint(normX:mappedFrom.0,normY:mappedFrom.1)
+                toPt=CGPoint(x:rect.midX,y:rect.midY)
+            }
+            return ScreenAnnotationItem(
+                rect:rect,
+                label:item.label ?? "",
+                shape:shape.isEmpty ? "box" : shape,
+                fromPoint:fromPt,
+                toPoint:toPt
+            )
         }
     }
 
@@ -1008,7 +1022,7 @@ final class VoiceStrip:NSPanel {
                     let summary=planActionSummary(for:decision,snap:snap)
                     let highlightRect=plannedRect ?? fallbackWindowRect
                     activeZoom=nil
-                    let item=ScreenAnnotationItem(rect:highlightRect,label:summary,circle:false)
+                    let item=ScreenAnnotationItem(rect:highlightRect,label:summary,shape:"arrow")
                     ScreenAnnotator.shared.showAnnotations([item],duration:10.0)
                     let center=CGPoint(x:highlightRect.midX,y:highlightRect.midY)
                     try? await pointer.glide(from:CGPoint(x:frame.midX,y:frame.minY),to:center,label:"指路")
@@ -1864,6 +1878,7 @@ private struct StripView:View {
     @ObservedObject var s:Session
     @ObservedObject private var journal=ActionJournal.shared
     @ObservedObject private var coach=TeachCoach.shared
+    @ObservedObject private var updater=UpdateController.shared
     let showPanel:()->Void
     let switchStyle:()->Void
     let toggleCommandBar:()->Void
@@ -2015,6 +2030,14 @@ private struct StripView:View {
             Button("切换到纯语音",action:switchStyle)
             Button(s.busy ? "暂停聆听":"恢复聆听"){s.toggleMic()}.disabled(s.model==nil)
             Button("急停当前任务（双击 Esc）"){s.emergencyStop()}
+            Divider()
+            Button("权限引导…"){
+                let sessionRef=s
+                OnboardingWindowController.shared.show(heReady:{ [weak sessionRef] in sessionRef?.heReady ?? false })
+            }
+            Button(updater.availableUpdate.map { "发现新版本 v\($0.version.description)" } ?? "检查更新…") {
+                UpdateController.shared.checkNow(userInitiated:true)
+            }
             Button("收起到 Dock",action:dismissToDock)
             Button("退出 Groudig"){NSApp.terminate(nil)}
         }
@@ -2031,6 +2054,7 @@ struct VoiceOnlyView:View {
     @ObservedObject var s:Session
     @ObservedObject private var journal=ActionJournal.shared
     @ObservedObject private var coach=TeachCoach.shared
+    @ObservedObject private var updater=UpdateController.shared
     let showPanel:()->Void
     let switchStyle:()->Void
     let toggleCommandBar:()->Void
@@ -2196,6 +2220,14 @@ struct VoiceOnlyView:View {
             Button("切换到胶囊浮窗",action:switchStyle)
             Button(s.busy ? "暂停聆听":"恢复聆听"){s.toggleMic()}.disabled(s.model==nil)
             Button("急停当前任务（双击 Esc）"){s.emergencyStop()}
+            Divider()
+            Button("权限引导…"){
+                let sessionRef=s
+                OnboardingWindowController.shared.show(heReady:{ [weak sessionRef] in sessionRef?.heReady ?? false })
+            }
+            Button(updater.availableUpdate.map { "发现新版本 v\($0.version.description)" } ?? "检查更新…") {
+                UpdateController.shared.checkNow(userInitiated:true)
+            }
             Button("收起到 Dock",action:dismissToDock)
             Button("退出 Groudig"){NSApp.terminate(nil)}
         }
