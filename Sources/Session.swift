@@ -16,6 +16,7 @@ final class Session:ObservableObject {
     @Published var executionMode:ExecutionMode=ExecutionModeStore.load() {
         didSet {
             ExecutionModeStore.save(executionMode)
+            if !executionMode.allowsActuation {cancelPrewarm()}
             guard !syncingExecutionMode else {return}
             let target=executionMode.allowsActuation
             if autoExecute != target {
@@ -26,7 +27,10 @@ final class Session:ObservableObject {
         }
     }
     @Published var autoExecute=UserDefaults.standard.object(forKey:"GroudigAutoExecute") as? Bool ?? true {
-        didSet {UserDefaults.standard.set(autoExecute,forKey:"GroudigAutoExecute")}
+        didSet {
+            UserDefaults.standard.set(autoExecute,forKey:"GroudigAutoExecute")
+            if !autoExecute {cancelPrewarm()}
+        }
     }
     @Published var speakReplies=VoiceSpeaker.shared.enabled {
         didSet {VoiceSpeaker.shared.enabled=speakReplies}
@@ -224,7 +228,9 @@ final class Session:ObservableObject {
         priorControl:Int?=nil,
         allowStream:(()->Bool)?=nil,
         onVerified:(()->Void)?=nil,
-        onWatch:((Helium.WatchSpec)->Void)?=nil
+        onWatch:((Helium.WatchSpec)->Void)?=nil,
+        onLiveStep:(@MainActor (Helium.Decision)->Void)?=nil,
+        onQueuedSteps:(@MainActor ([Helium.Decision])->Void)?=nil
     ) async throws ->Helium.Decision {
         let id=turn
         let sent=now()
@@ -240,6 +246,18 @@ final class Session:ObservableObject {
         activeSteering=nil
         let memoryPayload=MemoryStore.shared.promptContext()
         let desktopCtxPayload=DesktopContextBridge.contextualSnippet(forUtterance:words)
+        let forwardedLiveStep:(@MainActor (Helium.Decision)->Void)? = onLiveStep.map { handler in
+            { [weak self] step in
+                guard let self,!finished,self.turn==id,allowStream?() ?? true else {return}
+                handler(step)
+            }
+        }
+        let forwardedQueuedSteps:(@MainActor ([Helium.Decision])->Void)? = onQueuedSteps.map { handler in
+            { [weak self] steps in
+                guard let self,self.turn==id,allowStream?() ?? true else {return}
+                handler(steps)
+            }
+        }
         let result=try await he.timedDecision(
             words,
             image:image,
@@ -258,19 +276,22 @@ final class Session:ObservableObject {
             pendingQuestion:pendingQuestion,
             alternative:alternative,
             progress:progress,
-            onWatch:{ spec in watchBox.spec=spec }
-        ){ [weak self] partial in
-            guard let self,!finished,self.turn==id,(self.micOn || self.allowOfflineTextStream),
-                  allowStream?() ?? true else {return}
-            if self.streamNumber==nil {
-                self.heFirst=now()-sent
-                self.replyNumber+=1
-                self.streamNumber=self.replyNumber
-                self.lastCaptionTone = .normal
-                self.lastCaptionActions = []
-            }
-            self.captionChanged?(partial,self.replyNumber,nil)
-        }
+            onWatch:{ spec in watchBox.spec=spec },
+            onReply:{ [weak self] partial in
+                guard let self,!finished,self.turn==id,(self.micOn || self.allowOfflineTextStream),
+                      allowStream?() ?? true else {return}
+                if self.streamNumber==nil {
+                    self.heFirst=now()-sent
+                    self.replyNumber+=1
+                    self.streamNumber=self.replyNumber
+                    self.lastCaptionTone = .normal
+                    self.lastCaptionActions = []
+                }
+                self.captionChanged?(partial,self.replyNumber,nil)
+            },
+            onLiveStep:forwardedLiveStep,
+            onQueuedSteps:forwardedQueuedSteps
+        )
         try Task.checkCancellation()
         guard turn==id,allowStream?() ?? true else {throw CancellationError()}
         if result.answered,case .ignore=result.decision {resolveQuestion()}
@@ -482,6 +503,7 @@ final class Session:ObservableObject {
         }
     }
     var previewWindow:((NSRunningApplication) async throws ->DesktopSnapshot)? {didSet {syncWatch()}}
+    var prewarmApp:((URL) async -> Void)?
     private(set) var screenWatch:ScreenWatch?
     @Published var watchLabel=""
     var watchChanged:((Bool)->Void)?
@@ -886,8 +908,9 @@ final class Session:ObservableObject {
         return min(maxWait,max(minWait,totalBudget-elapsed))
     }
 
-    static func hasCorrection(_ text:String)->Bool {
-        text.range(of:#"不|别|取消|停止|改为|等一下|先等等|撤销|暂停|\b(no|stop|cancel|instead)\b"#,options:[.regularExpression,.caseInsensitive]) != nil
+    nonisolated static func hasCorrection(_ text:String)->Bool {
+        let normalized=text.replacingOccurrences(of:"’",with:"'").replacingOccurrences(of:"‘",with:"'")
+        return normalized.range(of:#"不|别|勿|取消|停止|改为|等一下|先等等|撤销|暂停|算了|\b(no|not|never|stop|cancel|instead|don't|dont|do\s+not)\b"#,options:[.regularExpression,.caseInsensitive]) != nil
     }
 
     // Only a uniquely identified AX button may tolerate a change away from its
@@ -1375,7 +1398,15 @@ final class Session:ObservableObject {
     }
     private var draft:Draft?
     private var audioDraft:(end:Double,words:Task<String?,Never>)?
+    private var prewarmedAppPath:String?
+    private var prewarmTask:Task<Void,Never>?
+    private func cancelPrewarm(){
+        prewarmTask?.cancel()
+        prewarmTask=nil
+        prewarmedAppPath=nil
+    }
     private func resetDraft(){
+        cancelPrewarm()
         nextStepPlan?.cancel()
         if let plan=visualDraft {withdrawPreview(plan);plan.cancel();visualDraft=nil}
         ActionPointer.desktop.endPreview()
@@ -1417,6 +1448,30 @@ final class Session:ObservableObject {
             audioDraft=(end,Task.detached(priority:.userInitiated){try? WebSearch.recognize(pcm,prompt:localPrompt)})
         }
         let text=sample.free
+        if earlyPlanning,earlyVision,autoExecute,executionMode.allowsActuation,micOn,
+           !TeachCoach.shared.active,pendingQuestion==nil,!appBusy,!steeringPaused,visualDraft==nil,
+           let match=EarlyAppPrewarmPolicy.extractAppCandidate(free:sample.free,fast:sample.fast,
+               knownNames:ApplicationNames.knownDisplayNames(),snr:sample.snr,
+               speechTime:sample.speechTime,audibleTime:sample.audible[listeningRange] ?? 0),
+           let url=ApplicationNames.resolveInstalled(match.appName),
+           let bundle=Bundle(url:url),bundle.bundleIdentifier != Bundle.main.bundleIdentifier,
+           PrivacyShield.shared.blockReason(appName:match.appName,bundleID:bundle.bundleIdentifier ?? "",windowTitle:"")==nil {
+            let targetPath=url.standardizedFileURL.path
+            if prewarmedAppPath != targetPath {
+                prewarmTask?.cancel()
+                prewarmedAppPath=targetPath
+                log("提前后台预热 · \(match.appName)","bolt.fill")
+                prewarmTask=Task { @MainActor [weak self] in
+                    guard let self,!Task.isCancelled,self.earlyPlanning,self.earlyVision,self.autoExecute,
+                          self.executionMode.allowsActuation,!self.appBusy,!self.steeringPaused,
+                          !TeachCoach.shared.active,self.pendingQuestion==nil,self.micOn,
+                          self.prewarmedAppPath==targetPath else {return}
+                    await self.prewarmApp?(url)
+                }
+            }
+        } else if prewarmTask != nil {
+            cancelPrewarm()
+        }
         if earlyPlanning,earlyVision,previewWindow != nil,!TeachCoach.shared.active,
            sample.snr>=3.6,(sample.audible[listeningRange] ?? 0)>=sample.speechTime*0.24,
            Self.windowRequest(text) {
@@ -1777,6 +1832,7 @@ final class Session:ObservableObject {
         steering:Obj?=nil,
         directDecision:Helium.Decision?=nil
     ) async {
+        cancelPrewarm()
         stopOutcomeWatch()
         initialSnapshot=nil
         pendingActionClock=nil
@@ -2135,7 +2191,24 @@ final class Session:ObservableObject {
             self.status=error.localizedDescription;self.reply(self.status);self.log(self.status)
         }
     }
+    static func shouldBypassWhisper(sample: Sample, range: ListeningRange, bundleID: String?,
+                                    hasPendingQuestion: Bool, allowsInstantExecution: Bool = true,
+                                    instantState: InstantCommandState = InstantCommandState(),
+                                    now: Double = 0) -> Bool {
+        guard allowsInstantExecution, !hasPendingQuestion, !sample.free.contains("[unk]"),
+              !Target.blocked(sample.fast), !Target.blocked(sample.free),
+              !hasCorrection(sample.fast), !hasCorrection(sample.free),
+              sample.snr >= 5.0, sample.speechTime >= 0.18,
+              (sample.audible[range] ?? 0) >= max(0.14, sample.speechTime * 0.32),
+              SafetyGuard.riskReason(action: "click", detail: sample.free) == nil else { return false }
+        return InstantCommands.match(sample.free, bundleID: bundleID, state: instantState, at: now) != nil
+    }
+
     private func online(_ sample:Sample){
+        if prewarmTask != nil, Self.hasCorrection(sample.free) || Self.hasCorrection(sample.fast)
+            || Target.blocked(sample.free) || Target.blocked(sample.fast) {
+            cancelPrewarm()
+        }
         if let plan=visualDraft,Self.hasCorrection(sample.free) {
             withdrawPreview(plan)
             plan.cancel()
@@ -2273,6 +2346,14 @@ final class Session:ObservableObject {
             watchInput(in:app)
         }
         shortTurn=sample.shortEndpoint ? number:nil
+        let bypassWhisper = paused == nil && !TeachCoach.shared.active && Self.shouldBypassWhisper(
+            sample: sample, range: listeningRange, bundleID: app?.bundleIdentifier,
+            hasPendingQuestion: pendingQuestion != nil, allowsInstantExecution: autoExecute && executionMode.allowsActuation,
+            instantState: instantState, now: now())
+        if bypassWhisper {
+            audio?.cancel()
+            log("CWS 跳过 Whisper 复核","bolt.horizontal")
+        }
         pressing=Task { @MainActor [weak self] in
             var handedOffToExecute=false
             defer {
@@ -2287,12 +2368,14 @@ final class Session:ObservableObject {
                     GlobalHotkeys.shared.setAutomating(false)
                 }
             }
-            let early=await audio?.value
-            var revised=early
-            // audioDraft is keyed by the final voiced sample. Extra trailing silence
-            // does not require a second Whisper process for the same speech.
-            if early==nil {
-                revised=await Task.detached(priority:.userInitiated){try? WebSearch.recognize(pcm)}.value
+            var revised: String? = nil
+            if !bypassWhisper {
+                let early=await audio?.value
+                revised=early
+                // Extra trailing silence does not require a second Whisper process.
+                if early==nil {
+                    revised=await Task.detached(priority:.userInitiated){try? WebSearch.recognize(pcm)}.value
+                }
             }
             guard let self,self.turn==id,self.micOn,!Task.isCancelled else {return}
             let words=revised ?? sample.free

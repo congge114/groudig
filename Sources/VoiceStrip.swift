@@ -150,6 +150,27 @@ final class VoiceStrip:NSPanel {
                 )
             }
         }
+        session.prewarmApp={ @MainActor url in
+            let entry=ApplicationNames.loadBundleEntry(at:url)
+            let bundleID=entry?.bundleID ?? Bundle(url:url)?.bundleIdentifier
+            let name=url.deletingPathExtension().lastPathComponent
+            var names=Set([name])
+            if let bundleID {names.insert(bundleID)}
+            if let entry {names.formUnion(entry.identityNames.union(entry.localizedNames))}
+            guard !Task.isCancelled,bundleID != Bundle.main.bundleIdentifier,
+                  names.allSatisfy({PrivacyShield.shared.blockReason(appName:$0,bundleID:bundleID ?? "",windowTitle:"")==nil})
+                  else {return}
+            let workspace=NSWorkspace.shared
+            if let running=workspace.runningApplications.first(where:{$0.bundleURL==url}) {
+                guard CGPreflightScreenCaptureAccess(),DesktopEngine.shared.hasOnScreenWindow(for:running),
+                      PrivacyShield.shared.blockReason(app:running,windowTitle:"")==nil else {return}
+                _ = try? await DesktopEngine.shared.capture(preferredApp:running,fullScreen:false,windowOnly:false)
+            } else {
+                let config=NSWorkspace.OpenConfiguration()
+                config.activates=false
+                _ = try? await workspace.openApplication(at:url,configuration:config)
+            }
+        }
         session.previewWindow={ [weak self] app in
             guard let self,app.processIdentifier==NSWorkspace.shared.frontmostApplication?.processIdentifier,
                   app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {throw Problem("前台窗口已切换")}
@@ -364,40 +385,7 @@ final class VoiceStrip:NSPanel {
     }
 
     private func resolveAppURL(_ rawName:String)->URL? {
-        let name=rawName.trimmingCharacters(in:.whitespacesAndNewlines)
-        let aliases:[String:[String]]=[
-            "系统设置":["System Settings","系统设置"],
-            "设置":["System Settings","系统设置"],
-            "备忘录":["Notes","备忘录"],
-            "计算器":["Calculator","计算器"],
-            "日历":["Calendar","日历"],
-            "时钟":["Clock","时钟"],
-            "地图":["Maps","地图"],
-            "文本编辑":["TextEdit","文本编辑"],
-            "提醒事项":["Reminders","提醒事项"],
-            "浏览器":["Safari","Safari浏览器"],
-            "safari浏览器":["Safari","Safari浏览器"],
-            "访达":["Finder","访达"],
-            "终端":["Terminal","终端"],
-            "邮件":["Mail","邮件"],
-            "信息":["Messages","信息"],
-            "音乐":["Music","音乐"],
-            "照片":["Photos","照片"],
-            "微信":["WeChat","微信"],
-            "chrome":["Google Chrome","Chrome"]
-        ]
-        var candidates=[name]
-        if let mapped=aliases[name.lowercased()] {candidates+=mapped}
-        for candidate in candidates {
-            if let running=NSWorkspace.shared.runningApplications.first(where:{
-                ($0.localizedName ?? "").caseInsensitiveCompare(candidate) == .orderedSame
-            })?.bundleURL {return running}
-            for base in ["/Applications","/System/Applications","/System/Applications/Utilities",NSHomeDirectory()+"/Applications"] {
-                let url=URL(fileURLWithPath:base).appendingPathComponent(candidate+".app")
-                if FileManager.default.fileExists(atPath:url.path) {return url}
-            }
-        }
-        return nil
+        ApplicationNames.resolveInstalled(rawName)
     }
 
     private func activeWindowTitle(for app:NSRunningApplication?)->String {
@@ -861,6 +849,17 @@ final class VoiceStrip:NSPanel {
         }
     }
 
+    @MainActor private final class LiveStreamAbort {
+        var aborted=false
+        var tasks:[Task<Void,Never>]=[]
+
+        func cancelAll() {
+            aborted=true
+            tasks.forEach { $0.cancel() }
+            tasks.removeAll()
+        }
+    }
+
     private func planDesktop(_ app:NSRunningApplication?,words:String,he:Helium,initial:Helium.Decision) async throws ->String {
         var currentApp=session.initialSnapshot?.app ?? app
         var snapshot=session.initialSnapshot
@@ -880,7 +879,33 @@ final class VoiceStrip:NSPanel {
         let maxSteps=12
         var stepsTaken=0
         var pointerRetractDelay=0.42
+        var queuedActions:[Helium.Decision]=[]
         pointer.homeAnchor=orbAnchorOnScreen()
+
+        func nextStepOrScreen(fallbackFull:Bool)->Helium.Decision {
+            if !queuedActions.isEmpty,
+               !Task.isCancelled,
+               session.executionMode.allowsActuation,
+               session.autoExecute,
+               !session.steeringPaused,
+               stepsTaken < maxSteps,
+               let app=currentApp,
+               !app.isTerminated,
+               privacyBlockReason(for:app)==nil {
+                let next=queuedActions.removeFirst()
+                switch next {
+                case .click(let ids,let coords,_,_,_,_):
+                    checkForChanges=ids.isEmpty && !coords.isEmpty
+                case .hover(nil,.some,_,_), .drag:
+                    checkForChanges=true
+                default:
+                    checkForChanges=false
+                }
+                return next
+            }
+            queuedActions.removeAll()
+            return .screen(full:fallbackFull)
+        }
 
         func interceptIfDuplicate(
             signature:String,
@@ -890,6 +915,7 @@ final class VoiceStrip:NSPanel {
             guard fallback.shouldInterceptDuplicate(signature:signature,method:method,summary:summary) else {
                 return (nil,false)
             }
+            queuedActions.removeAll()
             session.nextStepPlan?.cancel()
             activeZoom=nil
             if let retryRect = lastTargetRect ?? snapshot.map({ DesktopEngine.cocoaRect(fromCG:$0.cgRect) }) {
@@ -910,6 +936,7 @@ final class VoiceStrip:NSPanel {
             signature:String,
             summary:String
         ) throws -> String? {
+            queuedActions.removeAll()
             switch StrategyTracker.classifyError(error) {
             case .terminal:
                 throw error
@@ -949,6 +976,7 @@ final class VoiceStrip:NSPanel {
             var usingForecast=false
 
             if case .screen(let wantFull)=decision {
+                queuedActions.removeAll()
                 session.activeTaskOnScreen=true
                 activeZoom=nil
                 if stepsTaken > 0 || !progress.isEmpty {
@@ -964,7 +992,7 @@ final class VoiceStrip:NSPanel {
                 }
                 let targetLabel=wantFull ? "整个桌面" : (currentApp?.localizedName ?? "当前窗口")
                 session.showTask("正在查看 "+targetLabel)
-                if !wantFull,
+                if session.executionMode.allowsActuation, !wantFull,
                    let target=currentApp,
                    target.processIdentifier != getpid(),
                    privacyBlockReason(for:target)==nil {
@@ -1032,19 +1060,349 @@ final class VoiceStrip:NSPanel {
                     let som=prepareModelImage(for:captured)
                     let prior=trial.invalid ? nil : session.priorControl(captured,words:words,after:trial.steps)
                     requestedWatch=nil
-                    decision=try await session.decideDesktop(
-                        he,
-                        words:words,
-                        image:som.data,
-                        mimeType:som.mimeType,
-                        points:captured.points,
-                        controls:captured.controlSummary,
-                        context:ctx,
-                        progress:progress,
-                        priorControl:prior,
-                        onVerified:{verified=true},
-                        onWatch:{requestedWatch=$0}
-                    )
+                    let canStreamBatch = session.executionMode.allowsActuation
+                        && session.autoExecute
+                        && !captured.isFullScreen
+                        && !session.steeringPaused
+                        && stepsTaken < maxSteps
+                    if canStreamBatch {
+                        let liveAbort=LiveStreamAbort()
+                        var liveTask:Task<Void,Never>?=nil
+                        var liveExecutedCount=0
+                        var liveFailed=false
+                        var batchPrefix:[Helium.Decision]=[]
+
+                        func waitLiveReflex(_ reflex:AXReflexWaiter,timeout:Double=0.12) async throws {
+                            let signal=await reflex.waitForSignal(timeout:timeout)
+                            try Task.checkCancellation()
+                            let settle = signal != nil ? AXReflexPolicy.postSignalFlushDelay : 0.06
+                            try await Task.sleep(nanoseconds:UInt64((settle*1_000_000_000).rounded()))
+                            try Task.checkCancellation()
+                        }
+
+                        func executeLiveStep(_ liveDecision:Helium.Decision) async -> Bool {
+                            guard !liveAbort.aborted, !Task.isCancelled,
+                                  !session.steeringPaused,
+                                  session.executionMode.allowsActuation,
+                                  session.autoExecute,
+                                  stepsTaken < maxSteps,
+                                  let liveApp=currentApp ?? captured.app,
+                                  !liveApp.isTerminated,
+                                  privacyBlockReason(for:liveApp)==nil,
+                                  StreamBatchPolicy.isLiveStreamable(liveDecision,controls:captured.controlSummary) else {
+                                return false
+                            }
+                            session.nextStepPlan?.cancel()
+                            trial.invalid=true
+                            activeZoom=nil
+                            ScreenAnnotator.shared.clearAnnotations()
+                            do {
+                                switch liveDecision {
+                                case .click(let ids,let coords,let right,let clickCount,let modifiers,let customLabel):
+                                    guard !right,clickCount==1,modifiers.isEmpty else {return false}
+                                    let targetHit:DesktopHit? = ids.first.flatMap { captured.hits.indices.contains($0) ? captured.hits[$0] : nil }
+                                    let targetCG:CGPoint? = {
+                                        if let targetHit {return targetHit.cgCenter}
+                                        if let c=coords.first {return captured.cgPoint(normX:c.0,normY:c.1)}
+                                        return nil
+                                    }()
+                                    guard let targetCG else {return false}
+                                    let label=customLabel ?? targetHit?.label ?? "点击"
+                                    guard SafetyGuard.riskReason(action:"click",detail:label+" "+words)==nil else {return false}
+                                    let pt=DesktopEngine.cocoaPoint(fromCG:targetCG)
+                                    let haloRect=CGRect(x:pt.x-28,y:pt.y-20,width:56,height:40)
+                                    lastTargetRect=haloRect
+                                    ActionPointer.desktop.flashTarget(haloRect,tone:.targeting)
+                                    session.showTask("正在点击 "+label)
+                                    let reflex=AXReflexWaiter()
+                                    reflex.start(pid:liveApp.processIdentifier)
+                                    defer {reflex.stop()}
+                                    guard !liveAbort.aborted, !Task.isCancelled else {return false}
+                                    try await DesktopEngine.shared.performClick(
+                                        at:targetCG,
+                                        app:liveApp,
+                                        hit:targetHit,
+                                        windowID:captured.windowID,
+                                        button:.left,
+                                        clickCount:1,
+                                        modifiers:[],
+                                        label:label,
+                                        stripFrame:frame
+                                    )
+                                    try await waitLiveReflex(reflex)
+                                    let lower=label.lowercased()
+                                    let undoHint:UndoKind = {
+                                        if lower.contains("新建标签") || lower.contains("new tab") {return .closeTab}
+                                        if DesktopEngine.isWebOrElectronApp(liveApp) && targetHit?.role == "link" {return .backNavigation}
+                                        return .hotkey("cmd+z")
+                                    }()
+                                    ActionJournal.shared.record(
+                                        appName:captured.appName,
+                                        bundleID:liveApp.bundleIdentifier,
+                                        actionType:"click",
+                                        summary:"点击 "+label,
+                                        undoHint:undoHint
+                                    )
+                                    ActionPointer.desktop.flashTarget(haloRect,tone:.success)
+                                    progress.append("已点击 \(label)")
+                                    session.activeProgress=progress
+                                    stepsTaken+=1
+                                    fallback.recordProgress()
+                                    session.log("流式提前执行 · 点击 \(label)","bolt.horizontal.fill")
+                                    return true
+                                case .hover(let id,let x,let y,let customLabel):
+                                    let targetHit:DesktopHit? = id.flatMap { captured.hits.indices.contains($0) ? captured.hits[$0] : nil }
+                                    let targetCG:CGPoint? = {
+                                        if let targetHit {return targetHit.cgCenter}
+                                        if let x,let y {return captured.cgPoint(normX:x,normY:y)}
+                                        return nil
+                                    }()
+                                    guard let targetCG else {return false}
+                                    let label=customLabel ?? targetHit?.label ?? "悬停"
+                                    guard SafetyGuard.riskReason(action:"hover",detail:label)==nil else {return false}
+                                    let pt=DesktopEngine.cocoaPoint(fromCG:targetCG)
+                                    let haloRect=CGRect(x:pt.x-28,y:pt.y-20,width:56,height:40)
+                                    lastTargetRect=haloRect
+                                    ActionPointer.desktop.flashTarget(haloRect,tone:.targeting)
+                                    lyrics.avoidClick(pt)
+                                    session.showTask("正在悬停 "+label)
+                                    let reflex=AXReflexWaiter()
+                                    reflex.start(pid:liveApp.processIdentifier)
+                                    defer {reflex.stop()}
+                                    guard !liveAbort.aborted, !Task.isCancelled else {return false}
+                                    try await DesktopEngine.shared.performHover(
+                                        at:targetCG,
+                                        app:liveApp,
+                                        windowID:captured.windowID,
+                                        label:label,
+                                        stripFrame:frame
+                                    )
+                                    try await waitLiveReflex(reflex,timeout:0.14)
+                                    ActionJournal.shared.record(
+                                        appName:captured.appName,
+                                        bundleID:liveApp.bundleIdentifier,
+                                        actionType:"hover",
+                                        summary:"悬停 "+label,
+                                        undoHint:.none
+                                    )
+                                    ActionPointer.desktop.flashTarget(haloRect,tone:.success)
+                                    progress.append("已悬停 \(label)")
+                                    session.activeProgress=progress
+                                    stepsTaken+=1
+                                    fallback.recordProgress()
+                                    session.log("流式提前执行 · 悬停 \(label)","bolt.horizontal.fill")
+                                    return true
+                                case .type(let text,let id,let x,let y,let clear,let submit,let customLabel):
+                                    guard !submit,!text.isEmpty else {return false}
+                                    let targetHit:DesktopHit? = id.flatMap { captured.hits.indices.contains($0) ? captured.hits[$0] : nil }
+                                    let targetCG:CGPoint? = {
+                                        if let targetHit {return targetHit.cgCenter}
+                                        if let x,let y {return captured.cgPoint(normX:x,normY:y)}
+                                        return nil
+                                    }()
+                                    let desc=customLabel ?? "输入「\(String(text.prefix(18)))」"
+                                    guard SafetyGuard.riskReason(action:"type",detail:text+" "+desc)==nil else {return false}
+                                    let haloRect:CGRect? = targetCG.map { cg in
+                                        let pt=DesktopEngine.cocoaPoint(fromCG:cg)
+                                        return CGRect(x:pt.x-44,y:pt.y-18,width:88,height:36)
+                                    } ?? lastTargetRect
+                                    if let haloRect {
+                                        lastTargetRect=haloRect
+                                        ActionPointer.desktop.flashTarget(haloRect,tone:.targeting)
+                                    }
+                                    session.showTask("正在输入…")
+                                    let reflex=AXReflexWaiter()
+                                    reflex.start(pid:liveApp.processIdentifier)
+                                    defer {reflex.stop()}
+                                    guard !liveAbort.aborted, !Task.isCancelled else {return false}
+                                    try await DesktopEngine.shared.performType(
+                                        text:text,
+                                        at:targetCG,
+                                        app:liveApp,
+                                        hit:targetHit,
+                                        windowID:captured.windowID,
+                                        clearFirst:clear,
+                                        submit:false,
+                                        stripFrame:frame,
+                                        requireEmptyFocus:false
+                                    )
+                                    try await waitLiveReflex(reflex)
+                                    ActionJournal.shared.record(
+                                        appName:captured.appName,
+                                        bundleID:liveApp.bundleIdentifier,
+                                        actionType:"type",
+                                        summary:"输入「\(String(text.prefix(18)))」",
+                                        undoHint:.hotkey("cmd+z")
+                                    )
+                                    if let haloRect {ActionPointer.desktop.flashTarget(haloRect,tone:.success)}
+                                    progress.append("已输入「\(String(text.prefix(24)))」")
+                                    session.activeProgress=progress
+                                    stepsTaken+=1
+                                    fallback.recordProgress()
+                                    session.log("流式提前执行 · 输入「\(String(text.prefix(18)))」","bolt.horizontal.fill")
+                                    return true
+                                case .scroll(let direction,let amount,let x,let y):
+                                    let pt:CGPoint = (x != nil && y != nil)
+                                        ? captured.cgPoint(normX:x!,normY:y!)
+                                        : CGPoint(x:captured.cgRect.midX,y:captured.cgRect.midY)
+                                    let haloRect=DesktopEngine.cocoaRect(fromCG:captured.cgRect)
+                                    ActionPointer.desktop.flashTarget(haloRect,tone:.targeting)
+                                    session.showTask("正在滚动页面")
+                                    let reflex=AXReflexWaiter()
+                                    reflex.start(pid:liveApp.processIdentifier)
+                                    defer {reflex.stop()}
+                                    guard !liveAbort.aborted, !Task.isCancelled else {return false}
+                                    try await DesktopEngine.shared.performScroll(
+                                        at:pt,
+                                        app:liveApp,
+                                        windowID:captured.windowID,
+                                        direction:direction,
+                                        amount:amount,
+                                        stripFrame:frame
+                                    )
+                                    try await waitLiveReflex(reflex)
+                                    ActionJournal.shared.record(
+                                        appName:captured.appName,
+                                        bundleID:liveApp.bundleIdentifier,
+                                        actionType:"scroll",
+                                        summary:"向\(direction)滚动",
+                                        undoHint:.none
+                                    )
+                                    ActionPointer.desktop.flashTarget(haloRect,tone:.success)
+                                    progress.append("已向\(direction)滚动")
+                                    session.activeProgress=progress
+                                    stepsTaken+=1
+                                    fallback.recordProgress()
+                                    session.log("流式提前执行 · 向\(direction)滚动","bolt.horizontal.fill")
+                                    return true
+                                case .hotkey(let keys,let customLabel):
+                                    let desc=customLabel ?? keys
+                                    guard SafetyGuard.riskReason(action:"hotkey",detail:keys)==nil else {return false}
+                                    let haloRect=lastTargetRect ?? DesktopEngine.cocoaRect(fromCG:captured.cgRect)
+                                    ActionPointer.desktop.flashTarget(haloRect,tone:.targeting)
+                                    session.showTask("快捷键 "+desc)
+                                    let reflex=AXReflexWaiter()
+                                    reflex.start(pid:liveApp.processIdentifier)
+                                    defer {reflex.stop()}
+                                    guard !liveAbort.aborted, !Task.isCancelled else {return false}
+                                    try await DesktopEngine.shared.performHotkey(keys,app:liveApp,windowID:captured.windowID)
+                                    try await waitLiveReflex(reflex)
+                                    let normKey=keys.lowercased().replacingOccurrences(of:" ",with:"")
+                                    let undoHint:UndoKind = {
+                                        if normKey == "cmd+t" || normKey == "command+t" {return .closeTab}
+                                        if normKey == "cmd+z" || normKey == "command+z" {return .none}
+                                        return .hotkey("cmd+z")
+                                    }()
+                                    ActionJournal.shared.record(
+                                        appName:captured.appName,
+                                        bundleID:liveApp.bundleIdentifier,
+                                        actionType:"hotkey",
+                                        summary:"快捷键 \(keys)",
+                                        undoHint:undoHint
+                                    )
+                                    ActionPointer.desktop.flashTarget(haloRect,tone:.success)
+                                    progress.append("已按快捷键 \(keys)（\(desc)）")
+                                    session.activeProgress=progress
+                                    stepsTaken+=1
+                                    fallback.recordProgress()
+                                    session.log("流式提前执行 · 快捷键 \(keys)","bolt.horizontal.fill")
+                                    return true
+                                case .wait(let secs):
+                                    guard secs.isFinite,secs>=0,secs<=2.0 else {return false}
+                                    session.showTask("等待界面更新…")
+                                    try await Task.sleep(nanoseconds:UInt64((secs*1_000_000_000).rounded()))
+                                    try Task.checkCancellation()
+                                    progress.append("已等待 \(String(format:"%.1f",secs)) 秒")
+                                    session.activeProgress=progress
+                                    stepsTaken+=1
+                                    fallback.recordProgress()
+                                    session.log("流式提前执行 · 等待 \(String(format:"%.1f",secs))s","bolt.horizontal.fill")
+                                    return true
+                                default:
+                                    return false
+                                }
+                            } catch {
+                                return false
+                            }
+                        }
+
+                        do {
+                            decision=try await session.decideDesktop(
+                                he,
+                                words:words,
+                                image:som.data,
+                                mimeType:som.mimeType,
+                                points:captured.points,
+                                controls:captured.controlSummary,
+                                context:ctx,
+                                progress:progress,
+                                priorControl:prior,
+                                onVerified:{verified=true},
+                                onWatch:{requestedWatch=$0},
+                                onLiveStep:{ [weak self] step in
+                                    guard !liveAbort.aborted else {return}
+                                    let prev=liveTask
+                                    let task=Task<Void,Never> { @MainActor in
+                                        guard !liveAbort.aborted else {return}
+                                        await prev?.value
+                                        guard !liveAbort.aborted,let self,!liveFailed,!Task.isCancelled,!self.session.steeringPaused,stepsTaken < maxSteps else {
+                                            liveFailed=true
+                                            liveAbort.cancelAll()
+                                            return
+                                        }
+                                        if await executeLiveStep(step) {
+                                            liveExecutedCount+=1
+                                        } else {
+                                            liveFailed=true
+                                            liveAbort.cancelAll()
+                                        }
+                                    }
+                                    liveTask=task
+                                    liveAbort.tasks.append(task)
+                                },
+                                onQueuedSteps:{ steps in
+                                    batchPrefix=steps
+                                }
+                            )
+                        } catch {
+                            let pending=liveAbort.tasks
+                            liveAbort.cancelAll()
+                            for task in pending {await task.value}
+                            throw error
+                        }
+                        await liveTask?.value
+                        if liveFailed {
+                            queuedActions.removeAll()
+                            decision = .screen(full:captured.isFullScreen)
+                            continue
+                        }
+                        if !batchPrefix.isEmpty {
+                            queuedActions=Array(batchPrefix.dropFirst())+[decision]
+                            decision=batchPrefix[0]
+                            if liveExecutedCount > 0 {checkForChanges=false}
+                        } else if liveExecutedCount > 0 {
+                            if case .ignore=decision {
+                                decision = .screen(full:captured.isFullScreen)
+                                continue
+                            } else {
+                                checkForChanges=false
+                            }
+                        }
+                    } else {
+                        decision=try await session.decideDesktop(
+                            he,
+                            words:words,
+                            image:som.data,
+                            mimeType:som.mimeType,
+                            points:captured.points,
+                            controls:captured.controlSummary,
+                            context:ctx,
+                            progress:progress,
+                            priorControl:prior,
+                            onVerified:{verified=true},
+                            onWatch:{requestedWatch=$0}
+                        )
+                    }
                 }
                 if verified {
                     if let okRect = lastTargetRect {
@@ -1086,6 +1444,7 @@ final class VoiceStrip:NSPanel {
                 if checkForChanges {
                     let area=actionRegion(decision,frame:snap,zoom:activeZoom)
                     if try await tracker.changed(snap,near:area) {
+                        queuedActions.removeAll()
                         session.nextStepPlan?.cancel()
                         stalePlans+=1
                         guard stalePlans<=2 else {throw Problem("目标持续变化，已停止操作")}
@@ -1098,6 +1457,7 @@ final class VoiceStrip:NSPanel {
                 if let blocked=privacyBlockReason(for:currentApp) {throw Problem(blocked)}
                 try Task.checkCancellation()
                 if usingForecast && (currentApp?.isActive != true || !session.autoExecute || !session.earlyVision) {
+                    queuedActions.removeAll()
                     session.nextStepPlan?.cancel()
                     decision = .screen(full:false)
                     continue
@@ -1105,6 +1465,7 @@ final class VoiceStrip:NSPanel {
                 let plannedRect=targetCocoaRect(for:decision,snap:snap,zoom:activeZoom)
                 let fallbackWindowRect=DesktopEngine.cocoaRect(fromCG:snap.cgRect)
                 if session.executionMode.isDryRun {
+                    queuedActions.removeAll()
                     let summary=planActionSummary(for:decision,snap:snap)
                     let highlightRect=plannedRect ?? fallbackWindowRect
                     activeZoom=nil
@@ -1117,6 +1478,7 @@ final class VoiceStrip:NSPanel {
                     return "【预演模式】计划执行：\(summary)（未实际触发输入）"
                 }
                 if session.executionMode.isGuideOnly {
+                    queuedActions.removeAll()
                     let summary=planActionSummary(for:decision,snap:snap)
                     let highlightRect=plannedRect ?? fallbackWindowRect
                     activeZoom=nil
@@ -1136,37 +1498,47 @@ final class VoiceStrip:NSPanel {
             case .screen:
                 throw Problem("当前画面信息不足，请补充你要操作的目标。")
             case .answer(let response):
+                queuedActions.removeAll()
                 if let watch=requestedWatch,let snap=snapshot,let wid=snap.windowID,
                    let watchApp=currentApp ?? snap.app {
                     session.startOutcomeWatch(spec:watch,app:watchApp,windowID:wid,baseline:snap.cgImage)
                 }
                 return response
             case .cursor(let visible):
+                queuedActions.removeAll()
                 return pointer.setEnabled(visible)
             case .mode(let target):
+                queuedActions.removeAll()
                 switchInputMode(target)
                 return "未执行"
             case .dismiss:
+                queuedActions.removeAll()
                 dismissToDock()
                 return "未执行"
             case .ignore:
+                queuedActions.removeAll()
                 return "未执行"
             case .search:
+                queuedActions.removeAll()
                 return try session.executeSearch(decision)
             case .undo:
+                queuedActions.removeAll()
                 return try await undoLastAction()
             case .remember(let key,let value):
+                queuedActions.removeAll()
                 MemoryStore.shared.remember(key:key,value:value)
                 return "已记住：\(key)（\(value)）。"
             case .forget(let query):
+                queuedActions.removeAll()
                 let removed=MemoryStore.shared.forget(matching:query)
                 return removed>0 ? "已忘掉关于「\(query)」的 \(removed) 条记忆。" : "没有找到关于「\(query)」的偏好记忆。"
             case .wait(let secs):
                 activeZoom=nil
                 session.showTask("等待界面更新…")
                 try await Task.sleep(nanoseconds:UInt64(secs*1_000_000_000))
-                decision = .screen(full:snapshot?.isFullScreen ?? false)
+                decision = nextStepOrScreen(fallbackFull:snapshot?.isFullScreen ?? false)
             case .zoom(let zx,let zy,let span,let customLabel):
+                queuedActions.removeAll()
                 guard let snap=snapshot else {
                     decision = .screen(full:false)
                     continue
@@ -1193,6 +1565,7 @@ final class VoiceStrip:NSPanel {
                     onWatch:{requestedWatch=$0}
                 )
             case .annotate(let items,let reply):
+                queuedActions.removeAll()
                 guard let snap=snapshot else {
                     decision = .screen(full:false)
                     continue
@@ -1207,6 +1580,7 @@ final class VoiceStrip:NSPanel {
                 }
                 return reply ?? "已在屏幕上为你标出位置。"
             case .teach(let items,let instruction,let done):
+                queuedActions.removeAll()
                 if done {
                     activeZoom=nil
                     TeachCoach.shared.stop(reason:instruction)
@@ -1230,6 +1604,7 @@ final class VoiceStrip:NSPanel {
                 )
                 return "未执行"
             case .open(let name,let followUp):
+                queuedActions.removeAll()
                 activeZoom=nil
                 let openSig="open:\(name.trimmingCharacters(in:.whitespacesAndNewlines).lowercased()):\(followUp)"
                 let dupOpen=interceptIfDuplicate(signature:openSig,method:.open,summary:name)
@@ -1382,6 +1757,7 @@ final class VoiceStrip:NSPanel {
                 defer {clickReflex.stop()}
                 for (index,target) in targets.enumerated() {
                     if index>0,try await tracker.changed(snap,near:nil) {
+                        queuedActions.removeAll()
                         session.log("点击后界面已变化，重新定位剩余目标","viewfinder")
                         break
                     }
@@ -1465,7 +1841,7 @@ final class VoiceStrip:NSPanel {
                 session.activeProgress=progress
                 session.log(step,"cursorarrow.click")
                 stepsTaken+=1
-                decision = .screen(full:snap.isFullScreen)
+                decision = nextStepOrScreen(fallbackFull:snap.isFullScreen)
             case .hover(let id,let x,let y,let customLabel):
                 guard let snap=snapshot else {
                     decision = .screen(full:false)
@@ -1544,7 +1920,7 @@ final class VoiceStrip:NSPanel {
                 session.activeProgress=progress
                 session.log(step,"cursorarrow.motionlines")
                 stepsTaken+=1
-                decision = .screen(full:snap.isFullScreen)
+                decision = nextStepOrScreen(fallbackFull:snap.isFullScreen)
             case .type(let text,let id,let x,let y,let clear,let submit,let customLabel):
                 guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
                 let zoomUsed=activeZoom
@@ -1629,7 +2005,7 @@ final class VoiceStrip:NSPanel {
                 session.activeProgress=progress
                 session.log(step,"keyboard")
                 stepsTaken+=1
-                decision = .screen(full:snapshot?.isFullScreen ?? false)
+                decision = nextStepOrScreen(fallbackFull:snapshot?.isFullScreen ?? false)
             case .hotkey(let keys,let customLabel):
                 activeZoom=nil
                 guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
@@ -1689,8 +2065,9 @@ final class VoiceStrip:NSPanel {
                 session.log(step,"command")
                 stepsTaken+=1
                 if session.instantSingleShot {return step}
-                decision = .screen(full:snapshot?.isFullScreen ?? false)
+                decision = nextStepOrScreen(fallbackFull:snapshot?.isFullScreen ?? false)
             case .menubar(let path):
+                queuedActions.removeAll()
                 activeZoom=nil
                 guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
                 let joined=path.joined(separator:" → ")
@@ -1815,8 +2192,9 @@ final class VoiceStrip:NSPanel {
                 session.log(step,"arrow.up.arrow.down")
                 stepsTaken+=1
                 if session.instantSingleShot {return step}
-                decision = .screen(full:snap.isFullScreen)
+                decision = nextStepOrScreen(fallbackFull:snap.isFullScreen)
             case .drag(let fx,let fy,let tx,let ty,let customLabel):
+                queuedActions.removeAll()
                 guard stepsTaken < maxSteps else {return "已连续执行 \(maxSteps) 步，已暂停。"}
                 guard let snap=snapshot else {
                     decision = .screen(full:false)

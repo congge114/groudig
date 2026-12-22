@@ -72,6 +72,7 @@ final class InterfaceMemory: ObservableObject {
     private let defaults: UserDefaults
     private var salt: UUID
     private(set) var generation=0
+    private var deferredClears: [String?]?
     @Published private(set) var routes: [Route]
     @Published private(set) var storageError=false
     @Published var enabled: Bool {
@@ -96,7 +97,7 @@ final class InterfaceMemory: ObservableObject {
 
     private static func fresh(_ route:Route) -> Bool {
         let age=Date().timeIntervalSince(route.updated)
-        return age >= 0 && age < lifetime && !route.steps.isEmpty && route.steps.count <= 12
+        return route.uses > 0 && age >= 0 && age < lifetime && !route.steps.isEmpty && route.steps.count <= 12
     }
 
     private func digest(_ value:String) -> String {
@@ -177,6 +178,20 @@ final class InterfaceMemory: ObservableObject {
         return DistilledClick(controlID: id, uses: maxUses, bundle: page.bundle)
     }
 
+    // @Published notifies before storing the new value. Apply subscriber clears after that store.
+    @discardableResult
+    private func publishAndPersist(_ update: () -> Void) -> Bool {
+        let gen = generation
+        deferredClears = []
+        update()
+        let clears = deferredClears ?? []
+        deferredClears = nil
+        for bundle in clears { clear(bundle: bundle) }
+        guard generation == gen else { return false }
+        persist()
+        return !storageError
+    }
+
     func recordJITOutcome(page: Page?, words: String, controlID: Int, succeeded: Bool) {
         guard let page, let step = page.step(controlID), let goal = goalKey(words) else { return }
         let expectedSteps = [step]
@@ -185,17 +200,17 @@ final class InterfaceMemory: ObservableObject {
             guard let idx = routes.firstIndex(where: {
                 $0.bundle == page.bundle && $0.goal == goal && $0.steps == expectedSteps
             }) else { return }
-            routes[idx].uses += 1
-            routes[idx].updated = Date()
-            persist()
+            var updatedRoute = routes[idx]
+            updatedRoute.uses = updatedRoute.uses < Int.max ? updatedRoute.uses + 1 : Int.max
+            updatedRoute.updated = Date()
+            publishAndPersist { routes[idx] = updatedRoute }
         } else {
-            let before = routes.count
-            routes.removeAll {
-                $0.bundle == page.bundle && $0.goal == goal && $0.steps == expectedSteps
+            let remaining = routes.filter {
+                $0.bundle != page.bundle || $0.goal != goal || $0.steps != expectedSteps
             }
-            guard routes.count != before else { return }
+            guard remaining.count != routes.count else { return }
             generation += 1
-            persist()
+            publishAndPersist { routes = remaining }
         }
     }
 
@@ -217,15 +232,14 @@ final class InterfaceMemory: ObservableObject {
         guard enabled,verified,!trial.invalid,trial.generation==generation,
               let result,trial.bundle==result.bundle,trial.window==result.window,
               let id=trial.lastRecord,!trial.steps.isEmpty,let goal=goalKey(words) else {return false}
-        routes.removeAll {!Self.fresh($0)}
+        var updatedRoutes = routes.filter(Self.fresh)
         var uses=1
-        if let old=routes.firstIndex(where:{$0.bundle==result.bundle && $0.goal==goal && $0.steps==trial.steps}) {
-            uses=routes.remove(at:old).uses+1
+        if let old=updatedRoutes.firstIndex(where:{$0.bundle==result.bundle && $0.goal==goal && $0.steps==trial.steps}) {
+            let oldUses = updatedRoutes.remove(at: old).uses
+            uses = oldUses < Int.max ? oldUses + 1 : Int.max
         }
-        routes.insert(Route(bundle:result.bundle,goal:goal,steps:trial.steps,uses:uses,updated:Date(),journalID:id),at:0)
-        routes=Array(routes.prefix(Self.limit))
-        persist()
-        return !storageError
+        updatedRoutes.insert(Route(bundle:result.bundle,goal:goal,steps:trial.steps,uses:uses,updated:Date(),journalID:id),at:0)
+        return publishAndPersist { routes = Array(updatedRoutes.prefix(Self.limit)) }
     }
 
     func undo(_ record:UUID) {
@@ -235,6 +249,10 @@ final class InterfaceMemory: ObservableObject {
     }
 
     func clear(bundle:String?=nil) {
+        if deferredClears != nil {
+            deferredClears?.append(bundle)
+            return
+        }
         generation+=1
         routes.removeAll {bundle==nil || $0.bundle==bundle}
         if routes.isEmpty {salt=UUID()}

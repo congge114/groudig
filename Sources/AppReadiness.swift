@@ -6,6 +6,7 @@ import Foundation
 /// Privacy-limited readiness status snapshot persisted to disk for diagnostics & onboarding.
 /// Strictly excludes keys, URLs, paths, logs, history, app names, or screen content.
 struct AppReadinessRecord: Codable, Equatable, Sendable {
+    static let currentSchemaVersion = 1
     let version: Int
     let checkedAt: String
     let appVersion: String
@@ -16,7 +17,7 @@ struct AppReadinessRecord: Codable, Equatable, Sendable {
     let problems: [String]
 
     init(
-        version: Int = 1,
+        version: Int = AppReadinessRecord.currentSchemaVersion,
         checkedAt: String = AppReadinessRecord.isoTimestamp(),
         appVersion: String,
         accessibility: Bool,
@@ -111,8 +112,27 @@ struct AppReadinessRecord: Codable, Equatable, Sendable {
     }
 
     static func load(from url: URL = statusURL()) -> AppReadinessRecord? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(AppReadinessRecord.self, from: data)
+        guard let data = try? Data(contentsOf: url),
+              let record = try? JSONDecoder().decode(Self.self, from: data),
+              record.version == Self.currentSchemaVersion,
+              !record.appVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              ISO8601DateFormatter().date(from: record.checkedAt) != nil,
+              ["authorized", "notDetermined", "denied", "restricted"].contains(record.microphone) else { return nil }
+        return record
+    }
+
+    var summaryLine: String {
+        let ax = accessibility ? "✓" : "✗"
+        let sr = screenRecording ? "✓" : "✗"
+        let he = heReady ? "✓" : "✗"
+        var effective = problems
+        if effective.isEmpty {
+            effective = Self.computeProblems(accessibility: accessibility, screenRecording: screenRecording,
+                                             microphone: microphone, heReady: heReady)
+            if microphone != "authorized", !effective.contains("microphone") { effective.append("microphone") }
+        }
+        let problemsText = effective.isEmpty ? "无异常" : "待处理: \(effective.joined(separator: ", "))"
+        return "  [i] Groudig.app 权限快照（v\(appVersion) · \(checkedAt)）— 辅助功能:\(ax) 录屏:\(sr) 麦克风:\(microphone) He:\(he)（\(problemsText)）"
     }
 
     static func current(heReady: Bool, appVersion: String? = nil) -> AppReadinessRecord {

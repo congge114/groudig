@@ -16,7 +16,7 @@ enum Target:String,CaseIterable {
     }
     var title:String {spec.0}
     static func blocked(_ s:String)->Bool {
-        ["不","别","先等","取消","停止","之前","以前","关闭","先问","等等","等一下","不要","算了"].contains(where:s.contains)
+        Session.hasCorrection(s) || ["先等","之前","以前","关闭","先问","等等","无需"].contains(where:s.contains)
     }
     static func leading(_ s:String)->Target? {
         if blocked(s) {return nil}
@@ -96,6 +96,73 @@ struct Sample {
     var finished=false
     var cancelled=false
 }
+enum SASEPolicy {
+    static let instantEndpointSeconds: Double = 0.36
+    static let settledEndpointSeconds: Double = 0.54
+    static let defaultEndpointSeconds: Double = 0.88
+    static let patienceEndpointSeconds: Double = 1.38
+    // The audio queue only predicts a boundary. Session checks the actual app and command on MainActor.
+    private static let instantPhrases: Set<String> = [
+        "往下滚","往上滚","向下滚","向上滚","向上滚动","向下滚动","往上滚动","往下滚动",
+        "往下滚一点","往上滚一点","向下翻页","向上翻页",
+        "打开桌面","打开下载","打开文稿","打开应用程序","刷新页面","新建标签页",
+        "上一个标签页","下一个标签页","返回上一页"
+    ]
+    private static let incomplete = [
+        "和","或","以及","然后","并且","但是","如果","还是","还有","或者","再","并",
+        "就","给","向","往","把","从","对","在","先","要","想","请","帮",
+        "发","写","点","搜","查","买","删","改","换","开","关","看","找","问","说","打","做","天气"
+    ]
+
+    static func isAbsorbingInstantCommand(_ text: String, snr: Double, speechTime: Double, stableFor: Double) -> Bool {
+        guard snr.isFinite, snr >= 4.2, speechTime.isFinite, speechTime >= 0.20,
+              stableFor.isFinite, stableFor >= 0.16, !text.contains("[unk]") else { return false }
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return instantPhrases.contains(clean) && !StreamDecoder.needsPausePatience(clean)
+            && !incomplete.contains(where: clean.hasSuffix)
+            && SafetyGuard.riskReason(action: "click", detail: text) == nil
+    }
+
+    static func isSettledCompleteUtterance(_ text: String, snr: Double, speechTime: Double, stableFor: Double) -> Bool {
+        guard snr.isFinite, snr >= 4.0, speechTime.isFinite, speechTime >= 0.28,
+              stableFor.isFinite, stableFor >= 0.26, !text.contains("[unk]") else { return false }
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.count >= 4 && !StreamDecoder.needsPausePatience(text)
+            && !incomplete.contains(where: clean.hasSuffix)
+            && SafetyGuard.riskReason(action: "click", detail: text) == nil
+    }
+
+    static func pauseLimit(text: String, snr: Double, speechTime: Double, stableFor: Double,
+                           silence: Double, shortEndpointMatched: Bool) -> Double {
+        guard snr.isFinite, snr >= 0, speechTime.isFinite, speechTime >= 0,
+              stableFor.isFinite, stableFor >= 0, silence.isFinite, silence >= 0 else { return defaultEndpointSeconds }
+        if StreamDecoder.needsPausePatience(text) { return patienceEndpointSeconds }
+        if silence >= 0.27, stableFor >= 0.12, shortEndpointMatched { return 0.28 }
+        if isAbsorbingInstantCommand(text, snr: snr, speechTime: speechTime, stableFor: stableFor) {
+            return instantEndpointSeconds
+        }
+        if isSettledCompleteUtterance(text, snr: snr, speechTime: speechTime, stableFor: stableFor) {
+            return settledEndpointSeconds
+        }
+        return defaultEndpointSeconds
+    }
+}
+
+enum CWSScheduler {
+    static func launchThreshold(endpointSec: Double, whisperP90Sec: Double = 0.32) -> Double {
+        guard endpointSec.isFinite, whisperP90Sec.isFinite else { return 0.16 }
+        return max(0.14, min(endpointSec - 0.12, endpointSec - whisperP90Sec))
+    }
+
+    static func shouldLaunchAudioDraft(quiet: Double, endpointSec: Double, lastSpeech: Double?,
+                                       lastExportedSpeechEnd: Double?, whisperP90Sec: Double = 0.32) -> Bool {
+        guard quiet.isFinite, quiet >= 0, endpointSec.isFinite, endpointSec >= 0,
+              whisperP90Sec.isFinite, whisperP90Sec >= 0,
+              let end = lastSpeech, end.isFinite, end >= 0, lastExportedSpeechEnd != end else { return false }
+        return quiet >= launchThreshold(endpointSec: endpointSec, whisperP90Sec: whisperP90Sec)
+    }
+}
+
 final class StreamDecoder {
     static let terms=["计算器","日历","时钟","浏览器","文本 编辑","备忘录","地图"]
     static let grammar=terms.flatMap { ["打开 "+$0,"启动 "+$0,"帮 我 打开 "+$0,"请 打开 "+$0,"然后 打开 "+$0,"开启 "+$0] } +
@@ -112,6 +179,7 @@ final class StreamDecoder {
     private var peakEnvelope=0.0
     private var amplified=[Int16]()
     private var audio=Data()
+    private var lastExportedSpeechEnd: Double?
     init(_ m:SpeechModel) throws {
         model=m
         let grammar=String(decoding:try JSONEncoder().encode(Self.grammar),as:UTF8.self)
@@ -135,7 +203,7 @@ final class StreamDecoder {
         "帮我","请帮我","给我","我想","我要","我想让","麻烦","就是说","怎么说","这个",
         "嗯","呃","额","啊","哦","呢","把","让","去","在","用","的"
     ]
-    private static func needsPausePatience(_ text:String)->Bool {
+    static func needsPausePatience(_ text:String)->Bool {
         let clean=text.replacingOccurrences(of:"[unk]",with:"").trimmingCharacters(in:.whitespacesAndNewlines)
         guard !clean.isEmpty else {return false}
         if ["停","停止","取消","算了","继续","好的","对","是的","行","不用","收起"].contains(clean) {return false}
@@ -143,10 +211,9 @@ final class StreamDecoder {
         return hesitationSuffixes.contains(where:clean.hasSuffix)
     }
     static func pauseLimit(_ sample:Sample) -> Double {
-        if needsPausePatience(sample.free) {return 1.38}
-        if sample.silence >= 0.27,sample.stableFor >= 0.12,
-           sample.endpoint.matches(sample.free,end:sample.lastSpeech) {return 0.28}
-        return 0.88
+        SASEPolicy.pauseLimit(text: sample.free, snr: sample.snr, speechTime: sample.speechTime,
+            stableFor: sample.stableFor, silence: sample.silence,
+            shortEndpointMatched: sample.endpoint.matches(sample.free, end: sample.lastSpeech))
     }
     func feed(_ p:UnsafePointer<Int16>,_ n:Int,at t:Double)->Sample? {
         if snapshot.finished {return nil}
@@ -165,6 +232,7 @@ final class StreamDecoder {
             }
             voiced+=dt; quiet=0
             if snapshot.began==nil && voiced>=0.075 {snapshot.began=t-voiced; speechStart=duration-voiced}
+            if snapshot.lastSpeech != t {lastExportedSpeechEnd=nil}
             snapshot.lastSpeech=t
         } else {
             quiet+=dt;noise=0.96*noise+0.04*rms
@@ -207,13 +275,19 @@ final class StreamDecoder {
         if (quiet>=silenceLimit && snapshot.began != nil) ||
            (snapshot.began != nil && duration-speechStart>=15) ||
            (snapshot.began == nil && duration>=15) {
-            snapshot.shortEndpoint=silenceLimit<0.88 && quiet>=silenceLimit
+            snapshot.shortEndpoint=(silenceLimit == 0.28) && quiet>=silenceLimit
             return finish()
         }
-        if changed || snapshot.command != nil || t-lastReport>=0.065 {
+        let exportDraft = snapshot.began != nil && CWSScheduler.shouldLaunchAudioDraft(
+            quiet: quiet, endpointSec: silenceLimit, lastSpeech: snapshot.lastSpeech,
+            lastExportedSpeechEnd: lastExportedSpeechEnd)
+        if exportDraft || changed || snapshot.command != nil || t-lastReport>=0.065 {
             lastReport=t
             var event=snapshot
-            if snapshot.began != nil,quiet>=0.16,quiet<0.26 {event.utterance=audio}
+            if exportDraft {
+                event.utterance=audio
+                lastExportedSpeechEnd=snapshot.lastSpeech
+            }
             return event
         }
         return nil

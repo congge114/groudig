@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 // Synthetic controls and frames. No desktop permissions, microphone or network.
 @main @MainActor
@@ -1655,6 +1656,16 @@ enum P3Check {
         check(DesktopEngine.matchWindowIndex(in: [], forQuery: "PTA") == nil &&
               DesktopEngine.matchWindowIndex(in: multiWindows, forQuery: "   ") == nil,
               "matchWindowIndex returns nil on empty windows or blank query")
+        let reportWindows = [
+            AppWindowSummary(title: "项目汇总", minimized: false, isMain: true, onScreen: true, index: 0),
+            AppWindowSummary(title: "季度财务报告", minimized: true, isMain: false, onScreen: false, index: 1)
+        ]
+        check(DesktopEngine.matchWindowIndex(in: reportWindows, forQuery: "打开项目汇总") == 0,
+              "matchWindowIndex accepts a complete Chinese title")
+        check(DesktopEngine.matchWindowIndex(in: reportWindows, forQuery: "不要打开项目汇总") == nil,
+              "matchWindowIndex rejects negated requests")
+        check(DesktopEngine.matchWindowIndex(in: reportWindows, forQuery: "打开年度财务报表") == nil,
+              "matchWindowIndex rejects partial Chinese chunks")
 
         // 21. Spurious voice-interrupt rejection vs clear close-range stop & steering (Session.shouldPauseForVoiceInterrupt).
         check(!Session.shouldPauseForVoiceInterrupt(text: "这个", snr: 3.0, speechTime: 0.2, audibleTime: 0.1),
@@ -1678,6 +1689,381 @@ enum P3Check {
         check(Session.shouldPauseForVoiceInterrupt(text: "点左边那个", snr: 6.0, speechTime: 0.45, audibleTime: 0.30),
               "shouldPauseForVoiceInterrupt accepts clear deliberate mid-task steering")
 
+        // 22. Safe Multi-Step Streaming Execution (StreamBatchPolicy).
+        check(StreamBatchPolicy.maxBatchSteps == 4, "StreamBatchPolicy.maxBatchSteps == 4")
+        check(StreamBatchPolicy.isTerminal(.answer("完成")) &&
+              StreamBatchPolicy.isTerminal(.ignore) &&
+              StreamBatchPolicy.isTerminal(.dismiss) &&
+              StreamBatchPolicy.isTerminal(.undo) &&
+              StreamBatchPolicy.isTerminal(.zoom(x: 500, y: 500, span: 200, label: nil)) &&
+              StreamBatchPolicy.isTerminal(.screen(full: false)),
+              "StreamBatchPolicy.isTerminal marks terminal decisions")
+        check(!StreamBatchPolicy.isTerminal(.click(ids: [0], coords: [], right: false, clickCount: 1, modifiers: [], label: nil)) &&
+              !StreamBatchPolicy.isTerminal(.type(text: "hello", id: 0, x: nil, y: nil, clear: false, submit: false, label: nil)) &&
+              !StreamBatchPolicy.isTerminal(.scroll(direction: "down", amount: 3, x: nil, y: nil)) &&
+              !StreamBatchPolicy.isTerminal(.hotkey(keys: "cmd+f", label: nil)) &&
+              !StreamBatchPolicy.isTerminal(.wait(0.5)),
+              "StreamBatchPolicy.isTerminal returns false for non-terminal UI steps")
+
+        let batchControls = ["#0 [btn] 图层", "#1 [input] 搜索框", "#2 [btn] 确认支付", "#3 [btn] 删除账号"]
+        check(StreamBatchPolicy.isLiveStreamable(
+            .click(ids: [0], coords: [], right: false, clickCount: 1, modifiers: [], label: nil),
+            controls: batchControls
+        ), "StreamBatchPolicy allows safe single left click")
+        check(!StreamBatchPolicy.isLiveStreamable(
+            .click(ids: [2], coords: [], right: false, clickCount: 1, modifiers: [], label: nil),
+            controls: batchControls
+        ), "StreamBatchPolicy blocks click on risky control (确认支付)")
+        check(!StreamBatchPolicy.isLiveStreamable(
+            .click(ids: [0, 1], coords: [], right: false, clickCount: 1, modifiers: [], label: nil),
+            controls: batchControls
+        ), "StreamBatchPolicy blocks multi-target click mid-stream")
+        check(!StreamBatchPolicy.isLiveStreamable(
+            .click(ids: [0], coords: [], right: true, clickCount: 1, modifiers: [], label: nil),
+            controls: batchControls
+        ) && !StreamBatchPolicy.isLiveStreamable(
+            .click(ids: [0], coords: [], right: false, clickCount: 2, modifiers: [], label: nil),
+            controls: batchControls
+        ), "StreamBatchPolicy blocks right-click and double-click mid-stream")
+        check(StreamBatchPolicy.isLiveStreamable(
+            .hover(id: 0, x: nil, y: nil, label: nil),
+            controls: batchControls
+        ) && !StreamBatchPolicy.isLiveStreamable(
+            .hover(id: 3, x: nil, y: nil, label: nil),
+            controls: batchControls
+        ), "StreamBatchPolicy allows safe hover and blocks risky control hover")
+        check(StreamBatchPolicy.isLiveStreamable(
+            .type(text: "hello", id: 1, x: nil, y: nil, clear: false, submit: false, label: nil),
+            controls: batchControls
+        ), "StreamBatchPolicy allows non-submit safe type")
+        check(!StreamBatchPolicy.isLiveStreamable(
+            .type(text: "hello", id: 1, x: nil, y: nil, clear: false, submit: true, label: nil),
+            controls: batchControls
+        ) && !StreamBatchPolicy.isLiveStreamable(
+            .type(text: "", id: 1, x: nil, y: nil, clear: false, submit: false, label: nil),
+            controls: batchControls
+        ), "StreamBatchPolicy blocks submit=true and empty type mid-stream")
+        check(StreamBatchPolicy.isLiveStreamable(.scroll(direction: "down", amount: 4, x: nil, y: nil)),
+              "StreamBatchPolicy allows scroll mid-stream")
+        check(StreamBatchPolicy.isLiveStreamable(.wait(1.0)) &&
+              !StreamBatchPolicy.isLiveStreamable(.wait(3.0)) &&
+              !StreamBatchPolicy.isLiveStreamable(.wait(.nan)),
+              "StreamBatchPolicy allows wait <= 2.0s and rejects > 2.0s or NaN")
+        check(StreamBatchPolicy.isLiveStreamable(.hotkey(keys: "cmd+f", label: nil)),
+              "StreamBatchPolicy allows safe hotkey cmd+f")
+        for blockedKey in ["return", "enter", "delete", "backspace", "cmd+w", "cmd+q", "cmd+v", "cmd+return",
+                           "meta+return", "command+w", "⌘+v", "cmd+x", "cmd+s", "meta+shift+w", "⌥+forwarddelete"] {
+            check(!StreamBatchPolicy.isLiveStreamable(.hotkey(keys: blockedKey, label: nil)),
+                  "StreamBatchPolicy blocks mid-stream hotkey \(blockedKey)")
+        }
+        check(!StreamBatchPolicy.isLiveStreamable(.open("Safari", followUp: false)) &&
+              !StreamBatchPolicy.isLiveStreamable(.drag(fromX: 10, fromY: 10, toX: 90, toY: 90, label: nil)) &&
+              !StreamBatchPolicy.isLiveStreamable(.answer("好了")) &&
+              !StreamBatchPolicy.isLiveStreamable(.undo) &&
+              !StreamBatchPolicy.isLiveStreamable(.dismiss),
+              "StreamBatchPolicy blocks open/drag/answer/undo/dismiss mid-stream")
+
+        let longBatch: [Helium.Decision] = [
+            .click(ids: [0], coords: [], right: false, clickCount: 1, modifiers: [], label: nil),
+            .type(text: "abc", id: 1, x: nil, y: nil, clear: false, submit: false, label: nil),
+            .scroll(direction: "down", amount: 3, x: nil, y: nil),
+            .hotkey(keys: "cmd+f", label: nil),
+            .scroll(direction: "up", amount: 2, x: nil, y: nil)
+        ]
+        check(StreamBatchPolicy.trimBatch(longBatch).count == 4,
+              "StreamBatchPolicy.trimBatch caps batch at maxBatchSteps=4")
+        let terminalMidBatch: [Helium.Decision] = [
+            .click(ids: [0], coords: [], right: false, clickCount: 1, modifiers: [], label: nil),
+            .answer("已完成"),
+            .scroll(direction: "down", amount: 3, x: nil, y: nil)
+        ]
+        let trimmedTerminal = StreamBatchPolicy.trimBatch(terminalMidBatch)
+        if trimmedTerminal.count == 2, case .answer("已完成") = trimmedTerminal[1] {
+            check(true, "StreamBatchPolicy.trimBatch stops right after first terminal decision")
+        } else {
+            check(false, "StreamBatchPolicy.trimBatch stops right after first terminal decision")
+        }
+
+        // 23. Semantic endpointing, Whisper scheduling and causal frame leases.
+        func saseLimit(_ words: String, snr: Double = 6, stableFor: Double = 0.30,
+                       hint: Bool = false) -> Double {
+            SASEPolicy.pauseLimit(text: words, snr: snr, speechTime: 0.4, stableFor: stableFor,
+                                  silence: 0.27, shortEndpointMatched: hint)
+        }
+        check(saseLimit("请点击图层然后", hint: true) == 1.38, "SASE hesitation precedes hint")
+        check(saseLimit("向上滚动", hint: true) == 0.28, "SASE endpoint hint precedes instant")
+        for words in ["复制","全选","查找"] {
+            check(saseLimit(words) == 1.38, "SASE waits for an object after " + words)
+        }
+        for words in ["请帮我发","今天天气"] {
+            check(saseLimit(words) == 0.88, "SASE incomplete phrase " + words)
+        }
+        for words in ["往下滚","向上滚动","打开桌面","打开下载","刷新页面","新建标签页"] {
+            check(saseLimit(words, stableFor: 0.16) == 0.36, "SASE instant " + words)
+        }
+        check(saseLimit("请点击图层") == 0.54, "SASE settled utterance")
+        check(saseLimit("请点击图层和") == 0.88, "SASE incomplete conjunction")
+        check(saseLimit("向上滚动", snr: 3.9) == 0.88, "SASE low SNR")
+        check(saseLimit("向上滚动[unk]") == 0.88, "SASE unknown speech")
+        check(saseLimit("点击删除按钮") == 0.88, "SASE risky action")
+        check(saseLimit("请点击图层", stableFor: 0.25) == 0.88, "SASE unstable transcript")
+
+        func launchDraft(_ quiet: Double, end: Double?, exported: Double? = nil) -> Bool {
+            CWSScheduler.shouldLaunchAudioDraft(quiet: quiet, endpointSec: 0.54,
+                lastSpeech: end, lastExportedSpeechEnd: exported)
+        }
+        let draftThreshold = CWSScheduler.launchThreshold(endpointSec: 0.54)
+        check(abs(draftThreshold - 0.22) < 1e-9, "CWS subtracts Whisper p90")
+        check(CWSScheduler.launchThreshold(endpointSec: 0.36) == 0.14, "CWS minimum silence")
+        check(CWSScheduler.launchThreshold(endpointSec: .nan) == 0.16, "CWS non-finite fallback")
+        check(!launchDraft(0.3, end: nil), "CWS requires speech")
+        check(!launchDraft(0.21, end: 1), "CWS waits for threshold")
+        check(launchDraft(draftThreshold, end: 1), "CWS launches at threshold")
+        check(launchDraft(0.33, end: 1), "CWS survives delayed callback")
+        check(!launchDraft(0.33, end: 1, exported: 1), "CWS one draft per speech end")
+        check(launchDraft(0.33, end: 2, exported: 1), "CWS resumes after speech")
+
+        func bypassReview(_ words: String, peak: Double = 0.06, audible: Double = 0.3,
+                          duration: Double = 0.4, pending: Bool = false, fast: String = "",
+                          allowsInstantExecution: Bool = true) -> Bool {
+            var voice = Sample()
+            voice.free = words
+            voice.fast = fast
+            voice.speechTime = duration
+            voice.noiseFloor = 0.01
+            voice.peakRMS = peak
+            voice.audible[.normal] = audible
+            return Session.shouldBypassWhisper(sample: voice, range: .normal,
+                bundleID: "com.apple.finder", hasPendingQuestion: pending,
+                allowsInstantExecution: allowsInstantExecution)
+        }
+        check(bypassReview("向下滚动"), "CWS bypasses crisp nearby instant command")
+        for fast in ["不要复制", "不要打开"] {
+            check(!bypassReview("向下滚动", fast: fast), "CWS reviews fast negation " + fast)
+        }
+        check(!bypassReview("向下滚动", allowsInstantExecution: false), "CWS requires instant execution")
+        check(!bypassReview("向下滚动[unk]"), "CWS reviews unknown speech")
+        check(!bypassReview("向下滚动", peak: 0.049), "CWS reviews low SNR")
+        check(!bypassReview("向下滚动", pending: true), "CWS reviews pending answer")
+        check(!bypassReview("向下滚动", duration: 0.17), "CWS reviews short speech")
+        check(!bypassReview("向下滚动", audible: 0.13), "CWS requires audible minimum")
+        check(!bypassReview("向下滚动", audible: 0.2, duration: 1), "CWS requires audible fraction")
+        check(!bypassReview("点击删除按钮"), "CWS reviews risky command")
+        check(!bypassReview("不要向下滚动"), "CWS reviews negation")
+        check(!bypassReview("明天上午九点开会"), "CWS reviews dictation")
+        check(!bypassReview("刷新页面"), "CWS respects browser context")
+
+        let expectedTitleHash = WindowFrameCache.titleHash("A")
+        check(WindowFrameCache.shouldAcceptStreamFrame(liveTitle: "A", expectedTitleHash: expectedTitleHash, app: nil),
+              "CFL accepts the expected stream title")
+        check(!WindowFrameCache.shouldAcceptStreamFrame(liveTitle: "银行登录", expectedTitleHash: expectedTitleHash, app: nil),
+              "CFL rejects intervening stream title drift")
+        check(!WindowFrameCache.shouldAcceptStreamFrame(liveTitle: nil, expectedTitleHash: expectedTitleHash, app: nil),
+              "CFL rejects unavailable stream title")
+
+        func leaseVector(pid: pid_t = 12, id: CGWindowID = 23, x: CGFloat = 0,
+                         title: Int = 34, epoch: UInt64 = 45) -> FrameLeaseVector {
+            FrameLeaseVector(pid: pid, windowID: id, bounds: CGRect(x: x, y: 0, width: 800, height: 600),
+                             titleHash: title, privacyEpoch: epoch)
+        }
+        func acceptsLease(_ current: FrameLeaseVector, at time: Double = 10.2,
+                          maxAge: Double = FrameCachePolicy.maxFrameAge) -> Bool {
+            CausalFrameLeasePolicy.isValid(lease: leaseVector(), current: current,
+                capturedAt: 10, now: time, maxAge: maxAge)
+        }
+        check(acceptsLease(leaseVector()), "CFL accepts fresh matching frame")
+        check(!acceptsLease(leaseVector(epoch: 46)), "CFL rejects privacy change")
+        check(!acceptsLease(leaseVector(title: 35)), "CFL rejects title change")
+        check(!acceptsLease(leaseVector(pid: 13)), "CFL rejects PID change")
+        check(!acceptsLease(leaseVector(id: 24)), "CFL rejects window change")
+        check(acceptsLease(leaseVector(x: 2)), "CFL accepts bounds tolerance")
+        check(!acceptsLease(leaseVector(x: 2.01)), "CFL rejects bounds drift")
+        check(!acceptsLease(leaseVector(), at: 10.56), "CFL rejects stale frame")
+        check(!acceptsLease(leaseVector(), maxAge: 0.1), "CFL honors stricter age limit")
+        check(!acceptsLease(leaseVector(), at: .nan), "CFL rejects NaN time")
+        check(!acceptsLease(leaseVector(), maxAge: .nan), "CFL rejects NaN age limit")
+
+        checkAppPrewarm(check)
+        await checkNuclearRegressionFixes(check)
         print("P3 checks",checks)
+    }
+
+    // 24. Exact multi-locale app resolution and mid-sentence prewarming.
+    private static func checkAppPrewarm(_ check: (Bool, String) -> Void) {
+        func entry(_ name: String, _ localized: Set<String> = [], root: String = "/Apps") -> AppBundleEntry {
+            AppBundleEntry(url: URL(fileURLWithPath: root + "/" + name + ".app"), bundleID: nil,
+                           identityNames: [name.lowercased()], localizedNames: localized)
+        }
+        let preview = entry("Preview", ["预览", "vorschau"])
+        let finder = entry("Finder", ["访达"])
+        let safari = entry("Safari")
+        let catalog = [preview, finder, safari, entry("Mailspring")]
+        let live = RunningAppInfo(bundleID: "com.example.live", localizedName: "Preview",
+                                  executableName: "LiveViewer", bundleURL: entry("Live").url)
+        func resolve(_ query: String, running: [RunningAppInfo] = [], extra: [AppBundleEntry] = []) -> URL? {
+            ApplicationNames.resolve(query, running: running, catalog: catalog + extra)
+        }
+        check(resolve(" COM.EXAMPLE.LIVE ", running: [live]) == live.bundleURL, "running bundle ID")
+        check(resolve("Preview", running: [live]) == live.bundleURL, "running name precedes installed identity")
+        check(resolve("LiveViewer", running: [live]) == live.bundleURL, "running executable")
+        check(resolve("Preview") == preview.url, "exact bundle identity")
+        check(resolve("预览") == preview.url, "Chinese Preview")
+        check(resolve("Vorschau") == preview.url, "non-alias localized display name")
+        check(resolve("访达") == finder.url, "Chinese Finder")
+        check(resolve("浏览器") == safari.url, "Safari alias")
+        check(resolve("Safari", extra: [safari]) == safari.url, "duplicate path is unique")
+        check(resolve("Safari", extra: [entry("Safari", root: "/Other")]) == nil, "ambiguous bundle identity")
+        check(resolve("预览", extra: [entry("Viewer", ["预览"])]) == nil, "localized tie stops alias fallback")
+        let other = RunningAppInfo(bundleID: nil, localizedName: "Preview", executableName: nil, bundleURL: preview.url)
+        check(resolve("Preview", running: [live, other]) == nil, "running tie stops catalog fallback")
+        check(resolve("../Safari") == nil && resolve("..\\Safari") == nil, "reject traversal")
+        check(resolve("Mail") == nil, "Mail is not Mailspring")
+
+        func candidate(_ text: String, fast: String = "", snr: Double = 6,
+                       speech: Double = 0.5, audible: Double = 0.4) -> EarlyAppPrewarmMatch? {
+            EarlyAppPrewarmPolicy.extractAppCandidate(free: text, fast: fast, knownNames: ["Safari", "Chrome", "Mail"],
+                snr: snr, speechTime: speech, audibleTime: audible)
+        }
+        check(candidate("打开 Safari 帮我找 PTA") == EarlyAppPrewarmMatch(appName: "Safari", hasTrailingGoal: true),
+              "Safari with trailing goal")
+        check(candidate("帮我打开备忘录") == EarlyAppPrewarmMatch(appName: "备忘录", hasTrailingGoal: false),
+              "courteous pure open")
+        check(candidate("切到 Chrome 看一下") == EarlyAppPrewarmMatch(appName: "Chrome", hasTrailingGoal: true),
+              "switch to Chrome")
+        check(candidate("启动Safari浏览器帮我找资料")?.appName == "Safari浏览器", "longest app before Chinese verb")
+        check(candidate("open Safari")?.hasTrailingGoal == false, "explicit English open")
+        check(candidate("打开 Safari [unk]") == nil, "reject unknown speech")
+        check(candidate("打开 Safari", snr: 4.19) == nil, "reject low SNR")
+        check(candidate("打开 Safari", speech: 0.19) == nil, "reject short speech")
+        check(candidate("打开 Safari", audible: 0.13) == nil, "reject short audible time")
+        check(candidate("打开 Safari", speech: 1, audible: 0.27) == nil, "reject low audible fraction")
+        check(candidate("不要打开 Safari") == nil, "reject negated open")
+        check(candidate("打开 Safari", fast: "不要打开") == nil, "reject fast negation")
+        check(candidate("打开 Mailspring") == nil, "no partial app prefix")
+        check(candidate("打开下载") == nil, "folder alone cannot prewarm")
+        check(candidate("打开 Safari 删除邮件") == nil, "reject risky trailing goal")
+    }
+
+    // 25. QA regressions
+    private static func checkNuclearRegressionFixes(_ check: (Bool, String) -> Void) async {
+        if case .click(let ids, _, false, 1, _, _) = LineCommandParser.parse("click #12\r\n", pointCount: 20) {
+            check(ids == [12], "CRLF preserves click ID")
+        } else { check(false, "CRLF click") }
+        if case .scroll("down", 12, nil, nil) = LineCommandParser.parse("scroll down 12\r\n", pointCount: 20) {
+            check(true, "CRLF preserves scroll amount")
+        } else { check(false, "CRLF scroll") }
+        check(LineCommandParser.parse("\r\n", pointCount: 20) == nil, "empty CRLF command")
+        for separator in ["\r", "\u{0085}", "\u{2028}", "\u{2029}"] {
+            check(LineCommandParser.parseScript("none" + separator, pointCount: 20) == nil, "reject trailing separator")
+        }
+        check(CaptionMarkdown.parse("```swift\r\n\u{0301}\r\n```") == [.code(language: "swift", body: "\u{0301}")],
+              "preserve combining mark after CRLF")
+
+        func candidate(_ text: String, fast: String = "", snr: Double = 6, speech: Double = 0.5,
+                       audible: Double = 0.4) -> EarlyAppPrewarmMatch? {
+            EarlyAppPrewarmPolicy.extractAppCandidate(free: text, fast: fast, knownNames: ["Alpha"],
+                snr: snr, speechTime: speech, audibleTime: audible)
+        }
+        let windows = [AppWindowSummary(title: "Alpha", minimized: false, isMain: true, onScreen: true, index: 0)]
+        check(candidate("open Alpha") != nil && DesktopEngine.matchWindowIndex(in: windows, forQuery: "open Alpha") == 0,
+              "positive Alpha request")
+        for text in ["open Alpha, do not open it", "open Alpha, don't", "don’t open Alpha", "never open Alpha",
+                     "请勿打开Alpha", "open Alpha, don‘t", "打开Alpha算了"] {
+            check(Session.hasCorrection(text) && Target.blocked(text) && candidate(text) == nil &&
+                  candidate("open Alpha", fast: text) == nil && DesktopEngine.matchWindowIndex(in: windows, forQuery: text) == nil,
+                  "reject correction \(text)")
+        }
+        for mark in ["\u{200B}", "\u{200C}", "\u{200D}", "\u{FEFF}", "\u{2060}"] {
+            check(candidate("open Alpha\(mark)Beta") == nil && candidate("open Alpha", fast: mark) == nil,
+                  "reject invisible format scalars")
+        }
+        for bad in [Double.nan, .infinity, -1] {
+            check(candidate("open Alpha", snr: bad) == nil && candidate("open Alpha", speech: bad) == nil &&
+                  candidate("open Alpha", audible: bad) == nil, "prewarm rejects invalid audio \(bad)")
+            for (snr, speech, stable) in [(bad, 0.5, 0.4), (6.0, bad, 0.4), (6.0, 0.5, bad)] {
+                check(!SASEPolicy.isAbsorbingInstantCommand("向下滚动", snr: snr, speechTime: speech, stableFor: stable) &&
+                      !SASEPolicy.isSettledCompleteUtterance("向下滚动", snr: snr, speechTime: speech, stableFor: stable) &&
+                      SASEPolicy.pauseLimit(text: "向下滚动", snr: snr, speechTime: speech, stableFor: stable,
+                          silence: 0.4, shortEndpointMatched: true) == SASEPolicy.defaultEndpointSeconds,
+                      "SASE rejects invalid audio \(bad)")
+            }
+            check(SASEPolicy.pauseLimit(text: "向下滚动", snr: 6, speechTime: 0.5, stableFor: 0.4,
+                  silence: bad, shortEndpointMatched: true) == SASEPolicy.defaultEndpointSeconds, "invalid silence")
+            for (quiet, endpoint, end, p90) in [(bad, 0.8, 2.0, 0.3), (1.0, bad, 2.0, 0.3),
+                                                (1.0, 0.8, bad, 0.3), (1.0, 0.8, 2.0, bad)] {
+                check(!CWSScheduler.shouldLaunchAudioDraft(quiet: quiet, endpointSec: endpoint, lastSpeech: end,
+                      lastExportedSpeechEnd: nil, whisperP90Sec: p90), "CWS rejects invalid audio \(bad)")
+            }
+        }
+        check(!WindowFrameCache.shouldAcceptStreamFrame(liveTitle: "Something", expectedTitleHash: 0, app: nil) &&
+              WindowFrameCache.shouldAcceptStreamFrame(liveTitle: "", expectedTitleHash: 0, app: nil),
+              "empty stream title must remain empty")
+
+        let server = GroudigMCPServer()
+        for (method, code) in [("ping", -32602), ("notifications/initialized", -32600), ("notifications/cancelled", -32600)] {
+            var request: [String: Any] = ["jsonrpc": "2.0", "id": 1, "method": method]
+            if method == "ping" { request["params"] = "invalid" }
+            let response = await server.handleRequest(request)
+            check((response?["error"] as? [String: Any])?["code"] as? Int == code, "MCP rejects malformed \(method)")
+        }
+
+        let suite = "groudig.p3.regression.\(UUID().uuidString)"
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(suite, isDirectory: true)
+        let defaults = UserDefaults(suiteName: suite)!
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let snapshot = directory.appendingPathComponent("readiness.json")
+        func record(version: Int = 1, date: String = AppReadinessRecord.isoTimestamp(), app: String = "1.0",
+                    mic: String = "authorized") -> AppReadinessRecord {
+            AppReadinessRecord(version: version, checkedAt: date, appVersion: app, accessibility: false,
+                               screenRecording: true, microphone: mic, heReady: true, problems: [])
+        }
+        for invalid in [record(version: 99), record(date: "bad"), record(app: " "), record(mic: "unknown")] {
+            AppReadinessRecord.write(invalid, to: snapshot)
+            check(AppReadinessRecord.load(from: snapshot) == nil, "reject invalid readiness snapshot")
+        }
+        check(!record().summaryLine.contains("无异常"), "missing accessibility overrides empty problems")
+
+        struct Archive: Codable {
+            let salt: UUID
+            var routes: [InterfaceMemory.Route]
+        }
+        let file = directory.appendingPathComponent("routes.json")
+        let seed = InterfaceMemory(file: file, defaults: defaults)
+        let page = seed.page(bundle: "com.example.alpha", version: "1", window: 1, controls: [("btn", "导出")])!
+        var trial = InterfaceMemory.Trial(generation: seed.generation)
+        trial.add(page: page, id: 0, changed: true, journalID: UUID())
+        let words = "点击导出"
+        check(seed.finish(trial, words: words, result: page, verified: true), "seed regression route")
+        do {
+            var archive = try JSONDecoder().decode(Archive.self, from: Data(contentsOf: file))
+            let route = archive.routes[0]
+            archive.routes = [Int.max, 0, -1].map { uses in
+                var copy = route
+                copy.uses = uses
+                return copy
+            }
+            let data = try JSONEncoder().encode(archive)
+            for viaJIT in [true, false] {
+                try data.write(to: file)
+                let memory = InterfaceMemory(file: file, defaults: defaults)
+                check(memory.routes.map(\.uses) == [Int.max], "discard nonpositive route uses")
+                memory.recordJITOutcome(page: page, words: words, controlID: 0, succeeded: true)
+                check(memory.routes.first?.uses == Int.max, "JIT uses saturate")
+                check(memory.finish(trial, words: words, result: page, verified: true) &&
+                      memory.routes.first?.uses == Int.max, "finished route uses saturate")
+                let subscription = memory.$routes.dropFirst().prefix(1).sink { _ in memory.clear() }
+                if viaJIT {
+                    memory.recordJITOutcome(page: page, words: words, controlID: 0, succeeded: true)
+                } else {
+                    check(!memory.finish(trial, words: words, result: page, verified: true), "clear interrupts finish")
+                }
+                subscription.cancel()
+                check(memory.routes.isEmpty && !FileManager.default.fileExists(atPath: file.path),
+                      "subscriber clear survives route publication")
+            }
+        } catch { check(false, "route archive regression \(error)") }
     }
 }

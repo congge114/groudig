@@ -364,15 +364,14 @@ enum LineCommandParser {
     }
 
     static func parse(_ line: String, pointCount: Int) -> Helium.Decision? {
-        var clean = line
-        if clean.hasSuffix("\r\n") {
-            clean.removeLast(2)
-        } else if clean.hasSuffix("\n") {
-            clean.removeLast()
+        var scalars = line.unicodeScalars
+        if scalars.last == "\n" {
+            scalars.removeLast()
+            if scalars.last == "\r" { scalars.removeLast() }
         }
         // Reject embedded newlines/CR/Unicode line separators (must be a single complete line).
-        guard !clean.unicodeScalars.contains(where: isLineBreak) else { return nil }
-        guard let tokens = tokenize(clean), !tokens.isEmpty else { return nil }
+        guard !scalars.contains(where: isLineBreak) else { return nil }
+        guard let tokens = tokenize(String(scalars)), !tokens.isEmpty else { return nil }
         guard case .word(let rawVerb) = tokens[0] else { return nil }
 
         let verb = rawVerb.lowercased()
@@ -428,12 +427,9 @@ enum LineCommandParser {
     }
 
     static func parseScript(_ raw: String, pointCount: Int) -> [Helium.Decision]? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("{") else { return nil }
-
-        // Split strictly on LF (`\n`), stripping only a single preceding `\r` (CRLF).
-        // Bare `\r` or Unicode line separators remain in the line and are rejected by `parse`.
-        var lines = splitAlignedLines(trimmed).map { trimHorizontalWhitespace($0) }
+        var lines = splitAlignedLines(raw).map(trimHorizontalWhitespace).filter { !$0.isEmpty }
+        guard let start = lines.first, !start.hasPrefix("{"),
+              !start.unicodeScalars.contains(where: isLineBreak) else { return nil }
 
         if lines.count >= 3,
            let first = lines.first, first.hasPrefix("```"),
@@ -442,12 +438,9 @@ enum LineCommandParser {
             lines.removeLast()
         }
 
-        let nonEmpty = lines.filter { !$0.isEmpty }
-        guard !nonEmpty.isEmpty else { return nil }
-
         var decisions: [Helium.Decision] = []
-        decisions.reserveCapacity(nonEmpty.count)
-        for line in nonEmpty {
+        decisions.reserveCapacity(lines.count)
+        for line in lines {
             guard let decision = parse(line, pointCount: pointCount) else { return nil }
             decisions.append(decision)
         }
@@ -848,5 +841,125 @@ enum LineCommandParser {
             }
         }
         return tokens
+    }
+}
+
+/// Fail-closed policy governing live mid-stream execution and bounded multi-step batching.
+enum StreamBatchPolicy {
+    static let maxBatchSteps = 4
+
+    private static let blockedLiveExactHotkeys: Set<String> = [
+        "return", "enter", "delete", "backspace", "forwarddelete"
+    ]
+    private static let blockedLiveCommandKeys: Set<String> = ["w", "q", "v", "x", "s"]
+
+    /// Terminal decisions after which no subsequent batched step should execute.
+    static func isTerminal(_ decision: Helium.Decision) -> Bool {
+        switch decision {
+        case .answer, .ignore, .dismiss, .undo, .zoom, .screen, .mode, .annotate, .teach, .search, .cursor:
+            return true
+        case .open, .click, .hover, .type, .hotkey, .menubar, .scroll, .drag, .remember, .forget, .wait:
+            return false
+        }
+    }
+
+    /// Strict fail-closed gate for **mid-stream** execution (before ACP `end_turn`).
+    /// Only low-risk in-window UI steps pass; everything else waits safely for `end_turn`.
+    static func isLiveStreamable(_ decision: Helium.Decision, controls: [String] = []) -> Bool {
+        if LineCommandParser.riskReason(for: decision) != nil {
+            return false
+        }
+
+        switch decision {
+        case .click(let ids, let coords, let right, let clickCount, let modifiers, let label):
+            guard !right, clickCount == 1, modifiers.isEmpty else { return false }
+            guard ids.count + coords.count == 1 else { return false }
+            if let label, SafetyGuard.riskReason(action: "click", detail: label) != nil {
+                return false
+            }
+            for id in ids where controls.indices.contains(id) {
+                if SafetyGuard.riskReason(action: "click", detail: controls[id]) != nil {
+                    return false
+                }
+            }
+            return true
+
+        case .hover(let id, _, _, let label):
+            if let label, SafetyGuard.riskReason(action: "hover", detail: label) != nil {
+                return false
+            }
+            if let id, controls.indices.contains(id),
+               SafetyGuard.riskReason(action: "click", detail: controls[id]) != nil {
+                return false
+            }
+            return true
+
+        case .scroll:
+            return true
+
+        case .wait(let secs):
+            return secs.isFinite && secs >= 0 && secs <= 2.0
+
+        case .type(let text, let id, _, _, _, let submit, let label):
+            guard !submit, !text.isEmpty else { return false }
+            if SafetyGuard.riskReason(action: "type", detail: text) != nil {
+                return false
+            }
+            if let label, SafetyGuard.riskReason(action: "type", detail: label) != nil {
+                return false
+            }
+            if let id, controls.indices.contains(id),
+               SafetyGuard.riskReason(action: "type", detail: controls[id]) != nil {
+                return false
+            }
+            return true
+
+        case .hotkey(let keys, let label):
+            if SafetyGuard.riskReason(action: "hotkey", detail: keys) != nil {
+                return false
+            }
+            if let label, SafetyGuard.riskReason(action: "hotkey", detail: label) != nil {
+                return false
+            }
+            let normalized = keys
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: " ", with: "")
+            var modifiers = Set<String>()
+            var baseKey: String?
+            for part in normalized.split(separator: "+", omittingEmptySubsequences: false) {
+                let key = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                switch key {
+                case "cmd", "command", "meta", "⌘": modifiers.insert("cmd")
+                case "ctrl", "control", "⌃": modifiers.insert("ctrl")
+                case "opt", "option", "alt", "⌥": modifiers.insert("opt")
+                case "shift", "⇧": modifiers.insert("shift")
+                default:
+                    guard !key.isEmpty, baseKey == nil else { return false }
+                    baseKey = key
+                }
+            }
+            guard let baseKey, !blockedLiveExactHotkeys.contains(baseKey) else { return false }
+            return !modifiers.contains("cmd") || !blockedLiveCommandKeys.contains(baseKey)
+
+        case .open, .drag, .menubar, .annotate, .teach, .undo, .remember, .forget,
+             .mode, .dismiss, .answer, .ignore, .screen, .cursor, .zoom, .search:
+            return false
+        }
+    }
+
+    /// Trims a parsed batch to at most `max(1, maxSteps)` decisions, stopping immediately
+    /// after the first terminal decision so nothing executes after `.answer`/`.zoom`/`.undo`/`.ignore`.
+    static func trimBatch(_ decisions: [Helium.Decision], maxSteps: Int = maxBatchSteps) -> [Helium.Decision] {
+        let cap = max(1, maxSteps)
+        var trimmed: [Helium.Decision] = []
+        trimmed.reserveCapacity(min(decisions.count, cap))
+        for decision in decisions {
+            trimmed.append(decision)
+            if isTerminal(decision) || trimmed.count >= cap {
+                break
+            }
+        }
+        return trimmed
     }
 }

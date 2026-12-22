@@ -30,12 +30,21 @@ enum CaptionMarkdown {
 
     static func parse(_ input: String) -> [Block] {
         guard !input.isEmpty else { return [] }
-        let normalized = input
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        let lines = normalized
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map(String.init)
+        var lines: [String] = []
+        var line = ""
+        var previousWasCR = false
+        for scalar in input.unicodeScalars {
+            if scalar == "\r" || scalar == "\n" {
+                if scalar != "\n" || !previousWasCR {
+                    lines.append(line)
+                    line = ""
+                }
+            } else {
+                line.unicodeScalars.append(scalar)
+            }
+            previousWasCR = scalar == "\r"
+        }
+        lines.append(line)
 
         var blocks: [Block] = []
         var proseLines: [String] = []

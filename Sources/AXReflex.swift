@@ -81,6 +81,8 @@ final class AXReflexWaiter {
     private var startedAt: Double = 0
 
     private var pendingContinuation: CheckedContinuation<Double?, Never>?
+    private var nextWaitToken: UInt64 = 0
+    private var pendingToken: UInt64?
     private var timeoutTask: Task<Void, Never>?
 
     private(set) var firedAt: Double?
@@ -140,6 +142,8 @@ final class AXReflexWaiter {
         let safeTimeout = timeout.isFinite ? min(AXReflexPolicy.maxWaitCap, max(0, timeout)) : 0
         guard safeTimeout > 0, !Task.isCancelled else { return nil }
 
+        nextWaitToken &+= 1
+        let token = nextWaitToken
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Double?, Never>) in
                 if let firedAt = self.firedAt {
@@ -152,17 +156,18 @@ final class AXReflexWaiter {
                 }
                 self.resumePending(with: nil)
                 self.pendingContinuation = continuation
+                self.pendingToken = token
 
                 let delayNanos = UInt64((safeTimeout * 1_000_000_000.0).rounded())
                 self.timeoutTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: delayNanos)
                     guard let self, !Task.isCancelled else { return }
-                    self.resumePending(with: nil)
+                    self.resumePending(with: nil, matching: token)
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.resumePending(with: nil)
+                self?.resumePending(with: nil, matching: token)
             }
         }
     }
@@ -201,11 +206,13 @@ final class AXReflexWaiter {
         resumePending(with: elapsed)
     }
 
-    private func resumePending(with value: Double?) {
+    private func resumePending(with value: Double?, matching: UInt64? = nil) {
+        if let matching, pendingToken != matching { return }
         timeoutTask?.cancel()
         timeoutTask = nil
         guard let continuation = pendingContinuation else { return }
         pendingContinuation = nil
+        pendingToken = nil
         continuation.resume(returning: value)
     }
 

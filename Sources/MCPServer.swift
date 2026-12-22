@@ -252,9 +252,8 @@ final class GroudigMCPServer {
             return nil
         }
 
-        // Standard MCP notifications remain no-ops without reply.
         if method == "notifications/initialized" || method == "notifications/cancelled" {
-            return nil
+            return Self.errorResponse(id: validID, code: -32600, message: "Invalid Request: notification must not include id")
         }
 
         switch method {
@@ -272,6 +271,9 @@ final class GroudigMCPServer {
             return Self.successResponse(id: validID, result: result)
 
         case "ping":
+            if let rawParams = message["params"], !(rawParams is [String: Any] || rawParams is NSNull) {
+                return Self.errorResponse(id: validID, code: -32602, message: "Invalid params: expected object")
+            }
             return Self.successResponse(id: validID, result: [String: Any]())
 
         case "tools/list":

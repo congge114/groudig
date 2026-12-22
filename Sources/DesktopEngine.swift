@@ -546,7 +546,10 @@ final class DesktopEngine {
     nonisolated static func matchWindowIndex(in windows: [AppWindowSummary], forQuery query: String) -> Int? {
         guard !windows.isEmpty else { return nil }
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
+            .replacingOccurrences(of: "’", with: "'").replacingOccurrences(of: "‘", with: "'")
+        guard !trimmed.isEmpty,
+              trimmed.range(of: #"请勿|勿|不要|别|取消|停止|不许|无需|不用|算了|\b(don't|dont|do\s+not|never|cancel|stop|not)\b"#,
+                            options: [.regularExpression, .caseInsensitive]) == nil else { return nil }
 
         // 1. Extract ASCII alphanumeric tokens (>= 2 chars, excluding generic stopwords).
         var asciiTokens = [String]()
@@ -612,24 +615,8 @@ final class DesktopEngine {
                     score += 3 + min(tok.count, 6)
                 }
             }
-            for chunk in zhTokens {
-                if title.contains(chunk) {
-                    score += 5 + min(chunk.count, 8)
-                } else if chunk.count >= 4 {
-                    // Allow matching a meaningful 2-char sub-keyword only if the full chunk didn't match.
-                    let chars = Array(chunk)
-                    var matchedSub = false
-                    for i in 0...(chars.count - 2) {
-                        let sub = String(chars[i...(i + 1)])
-                        if title.contains(sub) {
-                            matchedSub = true
-                            break
-                        }
-                    }
-                    if matchedSub {
-                        score += 2
-                    }
-                }
+            for chunk in zhTokens where title.contains(chunk) {
+                score += 5 + min(chunk.count, 8)
             }
 
             if score > bestScore {
@@ -665,7 +652,8 @@ final class DesktopEngine {
     }
 
     private func cgWindowTitles(for pid: pid_t, option: CGWindowListOption) -> [(title: String, onScreen: Bool)] {
-        guard let rows = CGWindowListCopyWindowInfo(option, kCGNullWindowID) as? [[String: Any]] else {
+        guard let app = NSRunningApplication(processIdentifier: pid),
+              let rows = CGWindowListCopyWindowInfo(option, kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
         var items = [(title: String, onScreen: Bool)]()
@@ -678,7 +666,8 @@ final class DesktopEngine {
                 continue
             }
             let rawTitle = (row[kCGWindowName as String] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawTitle.isEmpty else { continue }
+            guard !rawTitle.isEmpty,
+                  PrivacyShield.shared.blockReason(app: app, windowTitle: rawTitle) == nil else { continue }
             let alpha = row[kCGWindowAlpha as String] as? Double ?? 0
             let onScreenFlag = (row[kCGWindowIsOnscreen as String] as? Bool) ?? (alpha > 0)
             items.append((String(rawTitle.prefix(80)), onScreenFlag && alpha > 0))
@@ -700,10 +689,8 @@ final class DesktopEngine {
 
         for win in axWindows.prefix(12) {
             let rawTitle = (attr(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard PrivacyShield.shared.blockReason(app: app, windowTitle: rawTitle) == nil else { continue }
             let title = String(rawTitle.prefix(80))
-            if PrivacyShield.shared.blockReason(app: app, windowTitle: title) != nil {
-                continue
-            }
             let minimized = (attr(win, kAXMinimizedAttribute) as? Bool) ?? false
             let isMain = (attr(win, kAXMainAttribute) as? Bool) ?? false
             let onScreen = !minimized && !app.isHidden && (title.isEmpty ? hasOnScreenWindow(for: app) : onScreenTitles.contains(title.lowercased()))
@@ -724,9 +711,6 @@ final class DesktopEngine {
         for row in allRows where summaries.count < 12 {
             let key = row.title.lowercased()
             guard !seenTitles.contains(key) else { continue }
-            if PrivacyShield.shared.blockReason(app: app, windowTitle: row.title) != nil {
-                continue
-            }
             seenTitles.insert(key)
             summaries.append(AppWindowSummary(
                 title: row.title,
@@ -762,10 +746,8 @@ final class DesktopEngine {
         var summaries = [AppWindowSummary]()
         for win in axWindows.prefix(12) {
             let rawTitle = (attr(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard PrivacyShield.shared.blockReason(app: app, windowTitle: rawTitle) == nil else { continue }
             let title = String(rawTitle.prefix(80))
-            if PrivacyShield.shared.blockReason(app: app, windowTitle: title) != nil {
-                continue
-            }
             let minimized = (attr(win, kAXMinimizedAttribute) as? Bool) ?? false
             let isMain = (attr(win, kAXMainAttribute) as? Bool) ?? false
             let onScreen = !minimized && !app.isHidden && onScreenTitles.contains(title.lowercased())
@@ -869,8 +851,8 @@ final class DesktopEngine {
             var unminimizedCount = 0
             for win in candidates {
                 if (attr(win, kAXMinimizedAttribute) as? Bool) == true {
-                    let title = (attr(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard PrivacyShield.shared.blockReason(app: app, windowTitle: title) == nil else { continue }
+                    let rawTitle = (attr(win, kAXTitleAttribute) as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard PrivacyShield.shared.blockReason(app: app, windowTitle: rawTitle) == nil else { continue }
                     _ = AXUIElementSetAttributeValue(win, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
                     _ = AXUIElementPerformAction(win, kAXRaiseAction as CFString)
                     unminimizedCount += 1
@@ -914,7 +896,6 @@ final class DesktopEngine {
         let manualAXScope = SecureFieldMask.shared.acquireManualAccessibility(for: targetApp)
         defer { manualAXScope.restore() }
 
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
 
         // Inspect target app's focused/main window once so both single-window capture and multi-monitor full-screen display selection agree.
@@ -945,6 +926,111 @@ final class DesktopEngine {
             }
         }
 
+        func matchesAX(_ rect: CGRect, _ ax: CGRect) -> Bool {
+            abs(rect.minX - ax.minX) < 6 && abs(rect.minY - ax.minY) < 6 &&
+            abs(rect.width - ax.width) < 6 && abs(rect.height - ax.height) < 6
+        }
+
+        @MainActor func checkWindow(_ app: NSRunningApplication, axTitle: String, cgTitle: String) throws {
+            if let blocked = PrivacyShield.shared.blockReason(app: app, windowTitle: cgTitle)
+                ?? PrivacyShield.shared.blockReason(app: app, windowTitle: axTitle) {
+                WindowFrameCache.shared.invalidate(reason: "privacy")
+                throw Problem(windowOnly ? "窗口已变化或受隐私保护" : blocked)
+            }
+            if windowOnly, NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+                throw Problem("窗口已变化或受隐私保护")
+            }
+        }
+
+        @MainActor func verifiedImage(_ cached: (image: CGImage, lease: FrameLeaseVector, capturedAt: Double),
+                                      app: NSRunningApplication, axWin: AXUIElement, bounds: CGRect,
+                                      axTitle: String, cgTitle: String) throws -> CGImage? {
+            let cache = WindowFrameCache.shared
+            let lease = cached.lease
+            guard let masked = try? self.applySecureFieldMask(to: cached.image, app: app, window: axWin,
+                windowID: lease.windowID, captureBounds: bounds, isFullScreen: false),
+                masked.maskedRects.isEmpty else {
+                cache.invalidate(reason: "secure-field")
+                return nil
+            }
+            guard !app.isTerminated, !app.isHidden,
+                  let row = self.windowInfo(lease.windowID, pid: lease.pid) else {
+                throw Problem("目标窗口已变化或受隐私保护")
+            }
+            let currentTitle = self.attr(axWin, kAXTitleAttribute) as? String ?? ""
+            try checkWindow(app, axTitle: currentTitle, cgTitle: row.title)
+            guard row.rect == bounds, row.title == cgTitle, currentTitle == axTitle,
+                  cache.currentPrivacyEpoch == lease.privacyEpoch else {
+                throw Problem("目标窗口已变化或受隐私保护")
+            }
+            let current = FrameLeaseVector(pid: app.processIdentifier, windowID: lease.windowID, bounds: row.rect,
+                titleHash: WindowFrameCache.titleHash(currentTitle.isEmpty ? row.title : currentTitle),
+                privacyEpoch: cache.currentPrivacyEpoch)
+            guard CausalFrameLeasePolicy.isValid(lease: lease, current: current, capturedAt: cached.capturedAt,
+                now: ProcessInfo.processInfo.systemUptime) else { return nil }
+            return masked.image
+        }
+
+        if !fullScreen, sample == nil, let app = targetApp, let axWin = targetAXWindow,
+           let axRect = targetWindowRect,
+           let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                 kCGNullWindowID) as? [[String: Any]] {
+            let pid = app.processIdentifier
+            let axTitle = attr(axWin, kAXTitleAttribute) as? String ?? ""
+            var matches: [(id: CGWindowID, rect: CGRect, title: String)] = []
+            for row in rows {
+                guard row[kCGWindowOwnerPID as String] as? pid_t == pid,
+                      row[kCGWindowLayer as String] as? Int == 0,
+                      let wid = row[kCGWindowNumber as String] as? CGWindowID,
+                      let bounds = row[kCGWindowBounds as String] as? [String: Any],
+                      let cgRect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                      cgRect.width >= 120, cgRect.height >= 90, matchesAX(cgRect, axRect) else { continue }
+                let cgTitle = row[kCGWindowName as String] as? String ?? ""
+                matches.append((wid, cgRect, cgTitle))
+            }
+            if matches.count > 1, !axTitle.isEmpty {
+                matches = matches.filter { $0.title == axTitle }
+            }
+            for (wid, cgRect, cgTitle) in matches where matches.count == 1 {
+                try checkWindow(app, axTitle: axTitle, cgTitle: cgTitle)
+                let resolvedTitle = axTitle.isEmpty ? cgTitle : axTitle
+                guard let cached = WindowFrameCache.shared.freshFrameWithTimestamp(pid: pid, windowID: wid,
+                    bounds: cgRect, title: resolvedTitle) else { break }
+                let (hits, points, summary) = try await harvestControls(in: axWin, bounds: cgRect)
+                try Task.checkCancellation()
+                guard let image = try? verifiedImage(cached, app: app, axWin: axWin, bounds: cgRect,
+                    axTitle: axTitle, cgTitle: cgTitle) else { break }
+                let (data, mime) = try encodeImage(image)
+                let read: @MainActor () async throws -> CGImage = {
+                    try checkWindow(app, axTitle: axTitle, cgTitle: cgTitle)
+                    if let next = WindowFrameCache.shared.freshFrameWithTimestamp(pid: pid, windowID: wid,
+                        bounds: cgRect, title: resolvedTitle),
+                       let shot = try verifiedImage(next, app: app, axWin: axWin, bounds: cgRect,
+                            axTitle: axTitle, cgTitle: cgTitle) { return shot }
+                    let fresh = try await self.capture(preferredApp: app, windowOnly: windowOnly)
+                    guard fresh.windowID == wid, fresh.cgRect == cgRect, fresh.windowTitle == resolvedTitle else {
+                        throw Problem("目标窗口已变化或受隐私保护")
+                    }
+                    return fresh.cgImage
+                }
+                return DesktopSnapshot(app: app, appName: app.localizedName ?? "", windowTitle: resolvedTitle,
+                    windowID: wid, cgRect: cgRect, isFullScreen: false, cgImage: image,
+                    imageWidth: image.width, imageHeight: image.height, imageData: data, mimeType: mime,
+                    points: points, controlSummary: summary, hits: hits, visibleApps: visibleAppNames(),
+                    sampleWindow: read)
+            }
+        }
+
+        async let contentTask = SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        var earlyControls: ([DesktopHit], [[Int]], [String])?
+        if !fullScreen, let app = targetApp, let axWin = targetAXWindow, let axRect = targetWindowRect {
+            let axTitle = attr(axWin, kAXTitleAttribute) as? String ?? ""
+            try checkWindow(app, axTitle: axTitle, cgTitle: "")
+            earlyControls = try await harvestControls(in: axWin, bounds: axRect)
+        }
+        let content = try await contentTask
+        try Task.checkCancellation()
+
         // Try capturing focused application window when not forced to fullScreen.
         if !fullScreen, let app = targetApp {
             let pid = app.processIdentifier
@@ -954,19 +1040,17 @@ final class DesktopEngine {
             }
             var matched: SCWindow?
             if let axRect = targetWindowRect {
-                matched = candidates.first { w in
-                    abs(w.frame.minX - axRect.minX) < 6 && abs(w.frame.minY - axRect.minY) < 6 &&
-                    abs(w.frame.width - axRect.width) < 6 && abs(w.frame.height - axRect.height) < 6
-                }
+                matched = candidates.first { matchesAX($0.frame, axRect) }
             }
             if matched == nil {
                 if let axRect = targetWindowRect {
-                    matched = candidates.min { a, b in
-                        let da = hypot(a.frame.midX - axRect.midX, a.frame.midY - axRect.midY)
-                            + abs(a.frame.width - axRect.width) + abs(a.frame.height - axRect.height)
-                        let db = hypot(b.frame.midX - axRect.midX, b.frame.midY - axRect.midY)
-                            + abs(b.frame.width - axRect.width) + abs(b.frame.height - axRect.height)
-                        return da < db
+                    func distance(_ frame: CGRect) -> CGFloat {
+                        hypot(frame.midX - axRect.midX, frame.midY - axRect.midY)
+                            + abs(frame.width - axRect.width) + abs(frame.height - axRect.height)
+                    }
+                    if let nearest = candidates.min(by: { distance($0.frame) < distance($1.frame) }),
+                       distance(nearest.frame) <= 80 {
+                        matched = nearest
                     }
                 } else {
                     matched = candidates.max { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }
@@ -986,17 +1070,13 @@ final class DesktopEngine {
             if let w = matched, let axWin = targetAXWindow {
                 let preAXTitle = (attr(axWin, kAXTitleAttribute) as? String) ?? ""
                 let preWinTitle = w.title ?? ""
-                if let blocked = PrivacyShield.shared.blockReason(app: app, windowTitle: preWinTitle)
-                    ?? PrivacyShield.shared.blockReason(app: app, windowTitle: preAXTitle) {
-                    WindowFrameCache.shared.invalidate(reason: "privacy")
-                    throw Problem(windowOnly ? "窗口已变化或受隐私保护" : blocked)
+                try checkWindow(app, axTitle: preAXTitle, cgTitle: preWinTitle)
+                let (hits, points, summary): ([DesktopHit], [[Int]], [String])
+                if let earlyControls, let axRect = targetWindowRect, matchesAX(w.frame, axRect) {
+                    (hits, points, summary) = earlyControls
+                } else {
+                    (hits, points, summary) = try await harvestControls(in: axWin, bounds: w.frame)
                 }
-                if windowOnly {
-                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
-                        throw Problem("窗口已变化或受隐私保护")
-                    }
-                }
-                let (hits, points, summary) = try await harvestControls(in: axWin, bounds: w.frame)
                 let config = SCStreamConfiguration()
                 let scale = min(2.0, (windowOnly ? (hits.count <= 12 ? 768.0 : 960.0) : 1024.0) / max(1, max(w.frame.width, w.frame.height)))
                 config.width = max(1, Int(w.frame.width * scale))
@@ -1017,29 +1097,19 @@ final class DesktopEngine {
                         WindowFrameCache.shared.invalidate(reason: "privacy")
                         throw Problem("目标窗口已变化或受隐私保护")
                     }
-                    if let cachedImage = WindowFrameCache.shared.freshFrame(pid: pid, windowID: w.windowID, bounds: w.frame) {
-                        do {
-                            let masked = try self.applySecureFieldMask(
-                                to: cachedImage,
-                                app: app,
-                                window: axWin,
-                                windowID: w.windowID,
-                                captureBounds: w.frame,
-                                isFullScreen: false
-                            )
-                            if !masked.maskedRects.isEmpty {
-                                WindowFrameCache.shared.invalidate(reason: "secure-field")
-                            }
-                            return masked
-                        } catch {
-                            WindowFrameCache.shared.invalidate(reason: "secure-field")
-                            throw error
-                        }
+                    if currentAXTitle == preAXTitle, row.title == preWinTitle,
+                       let cached = WindowFrameCache.shared.freshFrameWithTimestamp(pid: pid, windowID: w.windowID,
+                            bounds: w.frame, title: originalTitle),
+                       let image = try verifiedImage(cached, app: app, axWin: axWin, bounds: w.frame,
+                            axTitle: preAXTitle, cgTitle: row.title) {
+                        return (image, [])
                     }
+                    let preEpoch = WindowFrameCache.shared.currentPrivacyEpoch
                     let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
                     try Task.checkCancellation()
+                    let masked: (image: CGImage, maskedRects: [CGRect])
                     do {
-                        let masked = try self.applySecureFieldMask(
+                        masked = try self.applySecureFieldMask(
                             to: image,
                             app: app,
                             window: axWin,
@@ -1047,16 +1117,27 @@ final class DesktopEngine {
                             captureBounds: w.frame,
                             isFullScreen: false
                         )
-                        if !masked.maskedRects.isEmpty {
-                            WindowFrameCache.shared.invalidate(reason: "secure-field")
-                        } else if PrivacyShield.shared.blockReason(app: app, windowTitle: originalTitle) == nil {
-                            WindowFrameCache.shared.warm(window: w, pid: pid, width: config.width, height: config.height)
-                        }
-                        return masked
                     } catch {
                         WindowFrameCache.shared.invalidate(reason: "secure-field")
                         throw error
                     }
+                    let postAXTitle = self.attr(axWin, kAXTitleAttribute) as? String ?? ""
+                    guard !app.isTerminated, !app.isHidden,
+                          let postRow = self.windowInfo(w.windowID, pid: pid), postRow.rect == w.frame,
+                          WindowFrameCache.shared.currentPrivacyEpoch == preEpoch,
+                          PrivacyShield.shared.blockReason(app: app, windowTitle: postRow.title) == nil,
+                          PrivacyShield.shared.blockReason(app: app, windowTitle: postAXTitle) == nil else {
+                        WindowFrameCache.shared.invalidate(reason: "privacy")
+                        throw Problem("目标窗口已变化或受隐私保护")
+                    }
+                    if masked.maskedRects.isEmpty {
+                        let postTitle = postAXTitle.isEmpty ? postRow.title : postAXTitle
+                        WindowFrameCache.shared.warm(window: w, pid: pid, width: config.width, height: config.height,
+                                                     title: postTitle)
+                    } else {
+                        WindowFrameCache.shared.invalidate(reason: "secure-field")
+                    }
+                    return masked
                 }
                 let read: @MainActor () async throws -> CGImage = {
                     try await readWithMask().image
@@ -1097,7 +1178,9 @@ final class DesktopEngine {
                 }
                 try Task.checkCancellation()
                 let title = (attr(axWin, kAXTitleAttribute) as? String) ?? w.title ?? ""
-                guard PrivacyShield.shared.blockReason(app:app,windowTitle:title) == nil else {
+                guard let liveRow = windowInfo(w.windowID, pid: pid),
+                      PrivacyShield.shared.blockReason(app: app, windowTitle: liveRow.title) == nil,
+                      PrivacyShield.shared.blockReason(app:app,windowTitle:title) == nil else {
                     WindowFrameCache.shared.invalidate(reason: "privacy")
                     throw Problem("当前窗口受隐私保护")
                 }
@@ -1169,13 +1252,16 @@ final class DesktopEngine {
         let titleBlockedWindowIDs = Set(titleBlockedWindows.map(\.windowID))
 
         let filter: SCContentFilter
+        let excludedIDs: Set<CGWindowID>
         if titleBlockedWindows.isEmpty {
+            excludedIDs = []
             filter = SCContentFilter(display: display, excludingApplications: blockedApps, exceptingWindows: [])
         } else {
             let excludedWindows = content.windows.filter { w in
                 guard let pid = w.owningApplication?.processID else { return false }
                 return blockedPIDs.contains(pid) || titleBlockedWindowIDs.contains(w.windowID)
             }
+            excludedIDs = Set(excludedWindows.map(\.windowID))
             filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
         }
 
@@ -1207,6 +1293,25 @@ final class DesktopEngine {
             isFullScreen: true,
             additionalWindows: additionalWindows
         )
+        guard let liveRows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                        kCGNullWindowID) as? [[String: Any]] else {
+            throw Problem("当前画面受隐私保护，已停止查看")
+        }
+        for row in liveRows {
+            guard let pid = row[kCGWindowOwnerPID as String] as? pid_t,
+                  !titleBlockedWindows.isEmpty || !blockedPIDs.contains(pid),
+                  let id = row[kCGWindowNumber as String] as? CGWindowID, !excludedIDs.contains(id),
+                  let bounds = row[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.intersects(display.frame) else { continue }
+            let owner = NSRunningApplication(processIdentifier: pid)
+            let name = row[kCGWindowOwnerName as String] as? String ?? owner?.localizedName ?? ""
+            let liveTitle = row[kCGWindowName as String] as? String ?? ""
+            if PrivacyShield.shared.blockReason(appName: name, bundleID: owner?.bundleIdentifier ?? "",
+                                                windowTitle: liveTitle) != nil {
+                throw Problem("当前画面受隐私保护，已停止查看")
+            }
+        }
         let finalShot = maskedResult.image
         let (data, mime) = try encodeImage(finalShot)
 
@@ -1221,6 +1326,7 @@ final class DesktopEngine {
                 throw Problem("当前窗口受隐私保护")
             }
             (hits, points, summary) = (try? await harvestControls(in: axWin, bounds: display.frame)) ?? ([], [], [])
+            try Task.checkCancellation()
         }
 
         return DesktopSnapshot(

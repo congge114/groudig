@@ -587,7 +587,9 @@ extension Helium {
         outcomeWatch: String? = nil,
         onWatch: (@Sendable (WatchSpec) -> Void)? = nil,
         onReply: (@MainActor (String) -> Void)? = nil,
-        onLineAction: (@MainActor (Helium.Decision) -> Void)? = nil
+        onLineAction: (@MainActor (Helium.Decision) -> Void)? = nil,
+        onLiveStep: (@MainActor (Helium.Decision) -> Void)? = nil,
+        onQueuedSteps: (@MainActor ([Helium.Decision]) -> Void)? = nil
     ) async throws -> Outcome {
         let call = CallHandle()
         return try await withTaskCancellationHandler {
@@ -645,16 +647,67 @@ extension Helium {
                             items.append(["type": "image", "data": image.base64EncodedString(), "mimeType": mimeType])
                         }
                         items.append(["type": "text", "text": String(decoding: body, as: UTF8.self)])
-                        let lineStreaming = onLineAction != nil && agent == "desktop-guide" && !preview && afterAction == nil && afterControl == nil
+                        let hasModernStreaming = onLiveStep != nil || onQueuedSteps != nil
+                        let lineStreaming = (onLineAction != nil || hasModernStreaming) &&
+                            agent == "desktop-guide" &&
+                            !preview &&
+                            afterAction == nil &&
+                            afterControl == nil &&
+                            outcomeWatch == nil
                         var streamGuard = StreamGuard()
+                        var liveEmittedCount = 0
+                        var liveEligible = (lineStreaming && onLiveStep != nil)
                         var text = ""
                         let reply = try rpc("session/prompt", ["sessionId": currentSessionID(), "prompt": items], cancelToken: token) { chunk in
                             text += chunk
                             if let onReply, let value = Self.answerPrefix(text) {
                                 DispatchQueue.main.async { onReply(value) }
                             }
-                            if lineStreaming, !streamGuard.isDiverged, !LineCommandParser.isLikelyJSON(text) {
-                                _ = streamGuard.feed(chunk)
+                            if lineStreaming, !streamGuard.isDiverged {
+                                if LineCommandParser.isLikelyJSON(text) {
+                                    liveEligible = false
+                                } else {
+                                    let completedLines = streamGuard.feed(chunk)
+                                    if streamGuard.isDiverged {
+                                        liveEligible = false
+                                    } else if liveEligible, let onLiveStep {
+                                        for rawLine in completedLines {
+                                            let trimmedLine = rawLine.trimmingCharacters(in: .whitespaces)
+                                            if trimmedLine.isEmpty { continue }
+                                            if trimmedLine.hasPrefix("```") {
+                                                liveEligible = false
+                                                break
+                                            }
+                                            guard liveEmittedCount < StreamBatchPolicy.maxBatchSteps,
+                                                  let parsed = LineCommandParser.parse(trimmedLine, points: points),
+                                                  StreamBatchPolicy.isLiveStreamable(parsed, controls: controls) else {
+                                                liveEligible = false
+                                                break
+                                            }
+                                            if !desktop {
+                                                guard case .click = parsed else {
+                                                    liveEligible = false
+                                                    break
+                                                }
+                                            }
+                                            self.lock.lock()
+                                            let aborted = call.cancelled || self.closed
+                                            self.lock.unlock()
+                                            guard !aborted else {
+                                                liveEligible = false
+                                                break
+                                            }
+                                            liveEmittedCount += 1
+                                            DispatchQueue.main.async {
+                                                onLiveStep(parsed)
+                                            }
+                                            if liveEmittedCount >= StreamBatchPolicy.maxBatchSteps {
+                                                liveEligible = false
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         completedPromptTurn = true
@@ -729,20 +782,50 @@ extension Helium {
                            !streamGuard.isDiverged,
                            !streamGuard.hasPendingGap,
                            let decisions = LineCommandParser.parseScript(text, points: points),
-                           let lastDecision = decisions.last {
+                           !decisions.isEmpty {
                             _ = streamGuard.finish()
+                            let trimmedDecisions = StreamBatchPolicy.trimBatch(decisions)
+                            guard !trimmedDecisions.isEmpty else {
+                                throw Problem("He 未返回有效操作")
+                            }
                             if !desktop {
-                                let allClicks = decisions.allSatisfy {
+                                let allClicks = trimmedDecisions.allSatisfy {
                                     if case .click = $0 { return true }
                                     return false
                                 }
                                 guard allClicks else { throw Problem("He 未返回有效操作") }
                             }
-                            // Only emit validated, safety-cleared decisions AFTER full script validation.
-                            // Never silently drop a risky action — if any command in the script is risky,
-                            // skip live onLineAction callbacks and let the caller's safety gate handle the return value.
-                            // For multi-command scripts, emit preceding actions via `onLineAction` so the final
-                            // returned `lastDecision` is never double-delivered to both `onLineAction` and the caller.
+                            if hasModernStreaming {
+                                let remaining: [Helium.Decision] = liveEmittedCount < trimmedDecisions.count
+                                    ? Array(trimmedDecisions.dropFirst(liveEmittedCount))
+                                    : []
+                                let finalDecision: Helium.Decision
+                                let queuedPrefix: [Helium.Decision]
+                                if remaining.isEmpty {
+                                    finalDecision = .ignore
+                                    queuedPrefix = []
+                                } else if remaining.count == 1 {
+                                    finalDecision = remaining[0]
+                                    queuedPrefix = []
+                                } else {
+                                    queuedPrefix = Array(remaining.dropLast())
+                                    finalDecision = remaining[remaining.count - 1]
+                                }
+                                releaseCall(recordTurn: true)
+                                // Dispatch on main queue so all earlier `onLiveStep` blocks execute
+                                // strictly before `onQueuedSteps` and continuation resumption (FIFO).
+                                DispatchQueue.main.async {
+                                    if let onQueuedSteps, !queuedPrefix.isEmpty {
+                                        onQueuedSteps(queuedPrefix)
+                                    }
+                                    continuation.resume(returning: (finalDecision, nil, false, false))
+                                }
+                                return
+                            }
+                            // Legacy `onLineAction`-only path: preserve exact existing behavior.
+                            guard let legacyLast = decisions.last else {
+                                throw Problem("He 未返回有效操作")
+                            }
                             if let onLineAction {
                                 let hasRisk = decisions.contains { LineCommandParser.riskReason(for: $0) != nil }
                                 let streamedSteps = decisions.dropLast()
@@ -761,7 +844,7 @@ extension Helium {
                                 }
                             }
                             releaseCall(recordTurn: true)
-                            continuation.resume(returning: (lastDecision, nil, false, false))
+                            continuation.resume(returning: (legacyLast, nil, false, false))
                             return
                         }
                         throw Problem("He 未返回有效操作")

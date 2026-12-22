@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CoreMedia
 import CoreVideo
@@ -41,15 +42,50 @@ enum FrameCachePolicy {
     }
 }
 
+struct FrameLeaseVector: Equatable, Sendable {
+    let pid: pid_t
+    let windowID: CGWindowID
+    let bounds: CGRect
+    let titleHash: Int
+    let privacyEpoch: UInt64
+}
+
+enum CausalFrameLeasePolicy {
+    static func isValid(lease: FrameLeaseVector, current: FrameLeaseVector, capturedAt: Double,
+                        now: Double, maxAge: Double = FrameCachePolicy.maxFrameAge) -> Bool {
+        guard lease.privacyEpoch == current.privacyEpoch, lease.titleHash == current.titleHash,
+              maxAge.isFinite, maxAge >= 0, now - capturedAt <= maxAge + 1e-9 else { return false }
+        return FrameCachePolicy.isUsable(
+            cachedPID: lease.pid, cachedWindowID: lease.windowID, cachedBounds: lease.bounds,
+            capturedAt: capturedAt, targetPID: current.pid, targetWindowID: current.windowID,
+            targetBounds: current.bounds, now: now)
+    }
+}
+
 // MARK: - Lightweight SCStream Window Frame Cache
 
 final class WindowFrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     static let shared = WindowFrameCache()
 
+    static func titleHash(_ title: String) -> Int {
+        title.isEmpty ? 0 : title.hashValue
+    }
+
+    static func liveWindowTitle(windowID: CGWindowID, pid: pid_t) -> String? {
+        guard let rows = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let row = rows.first, (row[kCGWindowOwnerPID as String] as? pid_t) == pid else { return nil }
+        return row[kCGWindowName as String] as? String ?? ""
+    }
+
+    @MainActor
+    static func shouldAcceptStreamFrame(liveTitle: String?, expectedTitleHash: Int, app: NSRunningApplication?) -> Bool {
+        guard let liveTitle, Self.titleHash(liveTitle) == expectedTitleHash else { return false }
+        if let app, PrivacyShield.shared.blockReason(app: app, windowTitle: liveTitle) != nil { return false }
+        return true
+    }
+
     private struct CachedFrame {
-        let pid: pid_t
-        let windowID: CGWindowID
-        let bounds: CGRect
+        let lease: FrameLeaseVector
         let image: CGImage
         let capturedAt: Double
     }
@@ -60,6 +96,7 @@ final class WindowFrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         let bounds: CGRect
         let width: Int
         let height: Int
+        let titleHash: Int
     }
 
     private let lock = NSLock()
@@ -70,6 +107,12 @@ final class WindowFrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unche
     private var activeTarget: StreamTarget?
     private var stream: SCStream?
     private var generation: UInt64 = 0
+    private var privacyEpoch: UInt64 = 0
+    var currentPrivacyEpoch: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return privacyEpoch
+    }
     private var idleWorkItem: DispatchWorkItem?
 
     private override init() {
@@ -82,34 +125,43 @@ final class WindowFrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unche
 
     /// Returns a fresh cached `CGImage` in < 1ms when `FrameCachePolicy.isUsable` holds, else `nil`.
     func freshFrame(pid: pid_t, windowID: CGWindowID, bounds: CGRect) -> CGImage? {
-        let timestamp = clockNow()
+        freshFrame(pid: pid, windowID: windowID, bounds: bounds, titleHash: nil)?.image
+    }
+
+    func freshFrame(pid: pid_t, windowID: CGWindowID, bounds: CGRect, title: String)
+        -> (image: CGImage, lease: FrameLeaseVector)? {
+        guard let frame = freshFrameWithTimestamp(pid: pid, windowID: windowID, bounds: bounds, title: title)
+            else { return nil }
+        return (frame.image, frame.lease)
+    }
+
+    func freshFrameWithTimestamp(pid: pid_t, windowID: CGWindowID, bounds: CGRect, title: String)
+        -> (image: CGImage, lease: FrameLeaseVector, capturedAt: Double)? {
+        freshFrame(pid: pid, windowID: windowID, bounds: bounds, titleHash: Self.titleHash(title))
+    }
+
+    private func freshFrame(pid: pid_t, windowID: CGWindowID, bounds: CGRect, titleHash: Int?)
+        -> (image: CGImage, lease: FrameLeaseVector, capturedAt: Double)? {
         lock.lock()
         defer { lock.unlock() }
         guard let frame = cached else { return nil }
-        guard FrameCachePolicy.isUsable(
-            cachedPID: frame.pid,
-            cachedWindowID: frame.windowID,
-            cachedBounds: frame.bounds,
-            capturedAt: frame.capturedAt,
-            targetPID: pid,
-            targetWindowID: windowID,
-            targetBounds: bounds,
-            now: timestamp
-        ) else {
-            return nil
-        }
+        let current = FrameLeaseVector(pid: pid, windowID: windowID, bounds: bounds,
+            titleHash: titleHash ?? frame.lease.titleHash, privacyEpoch: privacyEpoch)
+        guard CausalFrameLeasePolicy.isValid(lease: frame.lease, current: current,
+            capturedAt: frame.capturedAt, now: clockNow()) else { return nil }
         if stream != nil {
             rescheduleIdleTimerLocked()
         }
-        return frame.image
+        return (frame.image, frame.lease, frame.capturedAt)
     }
 
     /// Starts or retargets the single lightweight `SCStream` (~4 fps, queueDepth 1) for `window`.
-    func warm(window: SCWindow, pid: pid_t, width: Int, height: Int) {
+    func warm(window: SCWindow, pid: pid_t, width: Int, height: Int, title: String = "") {
         guard CGPreflightScreenCaptureAccess(), width > 0, height > 0 else { return }
         let windowID = window.windowID
         let bounds = window.frame
-        let desired = StreamTarget(pid: pid, windowID: windowID, bounds: bounds, width: width, height: height)
+        let desired = StreamTarget(pid: pid, windowID: windowID, bounds: bounds, width: width, height: height,
+                                   titleHash: Self.titleHash(title))
 
         let previousStream: SCStream?
         let myGeneration: UInt64
@@ -118,6 +170,7 @@ final class WindowFrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         if let current = activeTarget,
            current.pid == desired.pid,
            current.windowID == desired.windowID,
+           current.titleHash == desired.titleHash,
            current.width == desired.width,
            current.height == desired.height,
            abs(current.bounds.origin.x - desired.bounds.origin.x) <= FrameCachePolicy.boundsTolerance,
@@ -136,8 +189,9 @@ final class WindowFrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         stream = nil
         activeTarget = desired
         if let existing = cached,
-           existing.pid != pid
-            || existing.windowID != windowID
+           existing.lease.pid != pid
+            || existing.lease.windowID != windowID
+            || existing.lease.titleHash != desired.titleHash
             || existing.image.width != width
             || existing.image.height != height {
             cached = nil
@@ -189,6 +243,7 @@ final class WindowFrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         _ = reason
         let streamToStop: SCStream?
         lock.lock()
+        privacyEpoch &+= 1
         generation &+= 1
         cached = nil
         activeTarget = nil
@@ -225,22 +280,31 @@ final class WindowFrameCache: NSObject, SCStreamOutput, SCStreamDelegate, @unche
         let expectedGeneration = generation
         lock.unlock()
 
+        // Sample the title before the main queue can be delayed by a later title change.
+        let timestamp = clockNow()
+        let liveTitle = Self.liveWindowTitle(windowID: target.windowID, pid: target.pid)
         var cgImageOut: CGImage?
         let status = VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cgImageOut)
         guard status == noErr, let cgImage = cgImageOut else { return }
 
-        let timestamp = clockNow()
-        lock.lock()
-        if self.stream === stream, generation == expectedGeneration {
-            cached = CachedFrame(
-                pid: target.pid,
-                windowID: target.windowID,
-                bounds: target.bounds,
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isGenerationCurrent(expectedGeneration) else { return }
+            let app = NSRunningApplication(processIdentifier: target.pid)
+            guard Self.shouldAcceptStreamFrame(liveTitle: liveTitle, expectedTitleHash: target.titleHash, app: app),
+                  app != nil || !PrivacyShield.shared.enabled else {
+                self.invalidate(reason: "title-drift")
+                return
+            }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard self.stream === stream, self.generation == expectedGeneration else { return }
+            self.cached = CachedFrame(
+                lease: FrameLeaseVector(pid: target.pid, windowID: target.windowID, bounds: target.bounds,
+                                        titleHash: target.titleHash, privacyEpoch: self.privacyEpoch),
                 image: cgImage,
                 capturedAt: timestamp
             )
         }
-        lock.unlock()
     }
 
     // MARK: - SCStreamDelegate
