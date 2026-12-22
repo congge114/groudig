@@ -4,8 +4,8 @@
 <key>CFBundleName</key><string>Groudig</string>
 <key>CFBundleDisplayName</key><string>Groudig</string>
 <key>CFBundleIdentifier</key><string>local.groudig.voice</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
+<key>CFBundleVersion</key><string>100</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
 <key>CFBundleExecutable</key><string>Groudig</string>
 <key>CFBundleIconFile</key><string>Groudig.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
