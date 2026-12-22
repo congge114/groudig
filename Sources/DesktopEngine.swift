@@ -31,6 +31,7 @@ struct DesktopSnapshot {
     let hits: [DesktopHit]
     let visibleApps: [String]
     var sampleWindow: (@MainActor () async throws -> CGImage)? = nil
+    var maskedRects: [CGRect] = []
 
     private static func primaryMaxY() -> CGFloat {
         if let primary = NSScreen.screens.first(where: { abs($0.frame.origin.x) < 0.5 && abs($0.frame.origin.y) < 0.5 }) ?? NSScreen.screens.first {
@@ -71,6 +72,7 @@ final class WindowTracker {
         let title: String
         let captured: Double
         let image: CGImage
+        var wasMasked: Bool = false
     }
 
     private var task: Task<Void,Never>?
@@ -102,11 +104,18 @@ final class WindowTracker {
     func sample(_ frame: DesktopSnapshot) async throws -> CGImage? {
         guard let read = frame.sampleWindow, let id = frame.windowID, let app = frame.app else {return nil}
         let token = revision
-        let image = try await read()
+        var image = try await read()
         try Task.checkCancellation()
         guard revision == token else {throw CancellationError()}
+        let hasMask = !frame.maskedRects.isEmpty
+        if hasMask {
+            guard let masked = SecureFieldMask.maskImage(image, quartzRects: frame.maskedRects, captureBounds: frame.cgRect) else {
+                throw Problem("隐私保护：无法遮罩密码输入区域，已停止截屏")
+            }
+            image = masked
+        }
         latest = Sample(windowID:id, pid:app.processIdentifier, bounds:frame.cgRect,
-                        title:frame.windowTitle, captured:now(), image:image)
+                        title:frame.windowTitle, captured:now(), image:image, wasMasked:hasMask)
         return image
     }
 
@@ -133,6 +142,97 @@ final class WindowTracker {
 }
 
 enum SafetyGuard {
+    enum HotkeyModifier: String, Hashable, Sendable {
+        case command, control, option, shift
+    }
+
+    struct CanonicalHotkey: Equatable, Hashable, Sendable {
+        let modifiers: Set<HotkeyModifier>
+        let canonicalKey: String
+        let keyCode: CGKeyCode
+
+        var cgEventFlags: CGEventFlags {
+            var flags: CGEventFlags = []
+            if modifiers.contains(.command) { flags.insert(.maskCommand) }
+            if modifiers.contains(.control) { flags.insert(.maskControl) }
+            if modifiers.contains(.option) { flags.insert(.maskAlternate) }
+            if modifiers.contains(.shift) { flags.insert(.maskShift) }
+            return flags
+        }
+    }
+
+    static let keyCodeMap: [String: CGKeyCode] = [
+        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
+        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
+        "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
+        "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36, "enter": 36,
+        "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
+        "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50, "delete": 51, "backspace": 51,
+        "escape": 53, "esc": 53, "forwarddelete": 117, "home": 115, "end": 119,
+        "pageup": 116, "pagedown": 121, "left": 123, "right": 124, "down": 125, "up": 126,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
+        "f9": 101, "f10": 109, "f11": 103, "f12": 111
+    ]
+
+    static func canonicalModifier(_ raw: String) -> HotkeyModifier? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "cmd", "command", "meta", "⌘": return .command
+        case "ctrl", "control", "⌃": return .control
+        case "opt", "option", "alt", "⌥": return .option
+        case "shift", "⇧": return .shift
+        default: return nil
+        }
+    }
+
+    static func canonicalKeyName(_ raw: String) -> String? {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard keyCodeMap[key] != nil else { return nil }
+        switch key {
+        case "backspace", "delete": return "delete"
+        case "enter", "return": return "return"
+        case "esc", "escape": return "escape"
+        default: return key
+        }
+    }
+
+    static func parseHotkey(_ combo: String) -> Result<CanonicalHotkey, Problem> {
+        let trimmed = combo.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .failure(Problem("快捷键无效：" + combo))
+        }
+        let rawParts = trimmed
+            .lowercased()
+            .split(separator: "+", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let keyPart = rawParts.last, !keyPart.isEmpty,
+              rawParts.allSatisfy({ !$0.isEmpty }) else {
+            return .failure(Problem("快捷键无效：" + combo))
+        }
+
+        var modifiers = Set<HotkeyModifier>()
+        for mod in rawParts.dropLast() {
+            guard let parsed = canonicalModifier(mod) else {
+                return .failure(Problem("不支持的修饰键：" + mod))
+            }
+            modifiers.insert(parsed)
+        }
+
+        guard let code = keyCodeMap[keyPart], let canonicalKey = canonicalKeyName(keyPart) else {
+            return .failure(Problem("不支持的按键：" + keyPart))
+        }
+
+        return .success(CanonicalHotkey(modifiers: modifiers, canonicalKey: canonicalKey, keyCode: code))
+    }
+
+    private static let highRiskHotkeys: Set<CanonicalHotkey> = [
+        CanonicalHotkey(modifiers: [.command], canonicalKey: "q", keyCode: 12),
+        CanonicalHotkey(modifiers: [.command, .shift], canonicalKey: "q", keyCode: 12),
+        CanonicalHotkey(modifiers: [.command, .option, .shift], canonicalKey: "q", keyCode: 12),
+        CanonicalHotkey(modifiers: [.command, .shift], canonicalKey: "delete", keyCode: 51),
+        CanonicalHotkey(modifiers: [.command, .shift], canonicalKey: "forwarddelete", keyCode: 117),
+        CanonicalHotkey(modifiers: [.command, .option], canonicalKey: "escape", keyCode: 53)
+    ]
+
     private static let sensitiveTerms = [
         "付款", "支付", "转账", "下单", "购买", "结账", "确认支付", "立即支付",
         "删除", "永久删除", "清空", "移除", "卸载", "格式化", "抹掉", "注销",
@@ -148,8 +248,7 @@ enum SafetyGuard {
             }
         }
         if action == "hotkey" {
-            let norm = lower.replacingOccurrences(of: " ", with: "")
-            if norm == "cmd+q" || norm == "command+q" || norm == "cmd+shift+backspace" || norm == "cmd+shift+delete" {
+            if case .success(let hotkey) = parseHotkey(detail), highRiskHotkeys.contains(hotkey) {
                 return "涉及高风险快捷键（\(detail)）"
             }
         }
@@ -184,8 +283,16 @@ final class DesktopEngine {
         return value
     }
 
-    private func label(for node: AXUIElement) -> String? {
-        for key in [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXValueAttribute, kAXIdentifierAttribute] {
+    private func label(for node: AXUIElement, allowValue: Bool = true) -> String? {
+        let role = attr(node, kAXRoleAttribute) as? String
+        let subrole = attr(node, kAXSubroleAttribute) as? String
+        if SecureFieldMask.isSecureField(role: role, subrole: subrole) {
+            return nil
+        }
+        let keys: [String] = allowValue
+            ? [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXValueAttribute, kAXIdentifierAttribute]
+            : [kAXTitleAttribute, kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXIdentifierAttribute]
+        for key in keys {
             if let s = attr(node, key) as? String {
                 let clean = s.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !clean.isEmpty {
@@ -359,7 +466,7 @@ final class DesktopEngine {
 
     private func encodeImage(_ cgImage: CGImage) throws -> (Data, String) {
         let rep = NSBitmapImageRep(cgImage: cgImage)
-        if let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72]) {
+        if let jpeg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.66]) {
             return (jpeg, "image/jpeg")
         }
         if let png = rep.representation(using: .png, properties: [:]) {
@@ -383,6 +490,36 @@ final class DesktopEngine {
         return names
     }
 
+    private func applySecureFieldMask(
+        to image: CGImage,
+        app: NSRunningApplication?,
+        window: AXUIElement?,
+        windowID: CGWindowID?,
+        captureBounds: CGRect,
+        isFullScreen: Bool,
+        additionalWindows: [(pid: pid_t, windowID: CGWindowID, frame: CGRect)] = []
+    ) throws -> (image: CGImage, maskedRects: [CGRect]) {
+        guard PrivacyShield.shared.enabled else { return (image, []) }
+        let verdict = SecureFieldMask.shared.verdict(
+            for: app,
+            window: window,
+            windowID: windowID,
+            captureBounds: captureBounds,
+            isFullScreen: isFullScreen,
+            additionalWindows: additionalWindows
+        )
+        switch verdict {
+        case .hold(let reason):
+            throw Problem(reason.userMessage)
+        case .mask(let rects):
+            guard !rects.isEmpty else { return (image, []) }
+            guard let masked = SecureFieldMask.maskImage(image, quartzRects: rects, captureBounds: captureBounds) else {
+                throw Problem("隐私保护：无法遮罩密码输入区域，已停止截屏")
+            }
+            return (masked, rects)
+        }
+    }
+
     func capture(preferredApp: NSRunningApplication? = nil, fullScreen: Bool = false, windowOnly: Bool = false, reusing sample: WindowTracker.Sample? = nil) async throws -> DesktopSnapshot {
         guard AXIsProcessTrusted() else { throw Problem("请允许 Groudig 使用辅助功能") }
         guard CGPreflightScreenCaptureAccess() || (!windowOnly && CGRequestScreenCaptureAccess()) else { throw Problem("请允许 Groudig 录制屏幕") }
@@ -402,6 +539,9 @@ final class DesktopEngine {
         if fullScreen, let targetApp, !targetApp.isActive {
             throw Problem("目标应用在后台，已停止全屏查看")
         }
+        let manualAXScope = SecureFieldMask.shared.acquireManualAccessibility(for: targetApp)
+        defer { manualAXScope.restore() }
+
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
 
@@ -443,44 +583,79 @@ final class DesktopEngine {
             }
 
             if let w = matched {
+                let preAXTitle = (attr(axWin, kAXTitleAttribute) as? String) ?? ""
+                let preWinTitle = w.title ?? ""
+                if let blocked = PrivacyShield.shared.blockReason(app: app, windowTitle: preWinTitle)
+                    ?? PrivacyShield.shared.blockReason(app: app, windowTitle: preAXTitle) {
+                    throw Problem(windowOnly ? "窗口已变化或受隐私保护" : blocked)
+                }
                 if windowOnly {
-                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,
-                          PrivacyShield.shared.blockReason(app:app,windowTitle:w.title ?? "")==nil,
-                          PrivacyShield.shared.blockReason(app:app,windowTitle:attr(axWin,kAXTitleAttribute) as? String ?? "")==nil
-                    else {throw Problem("窗口已变化或受隐私保护")}
+                    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                        throw Problem("窗口已变化或受隐私保护")
+                    }
                 }
                 let (hits, points, summary) = try await harvestControls(in: axWin, bounds: w.frame)
                 let config = SCStreamConfiguration()
-                let scale = min(2.0, (windowOnly ? (hits.count <= 12 ? 768.0 : 1024.0) : 1360.0) / max(1, max(w.frame.width, w.frame.height)))
+                let scale = min(2.0, (windowOnly ? (hits.count <= 12 ? 768.0 : 960.0) : 1024.0) / max(1, max(w.frame.width, w.frame.height)))
                 config.width = max(1, Int(w.frame.width * scale))
                 config.height = max(1, Int(w.frame.height * scale))
                 config.showsCursor = false
                 config.ignoreShadowsSingleWindow = true
                 let filter = SCContentFilter(desktopIndependentWindow:w)
-                let originalTitle = (attr(axWin,kAXTitleAttribute) as? String) ?? w.title ?? ""
-                let read: @MainActor () async throws -> CGImage = { [weak self] in
+                let originalTitle = preAXTitle.isEmpty ? preWinTitle : preAXTitle
+                let readWithMask: @MainActor () async throws -> (image: CGImage, maskedRects: [CGRect]) = { [weak self] in
                     guard let self, !app.isTerminated, !app.isHidden,
                           let row = self.windowInfo(w.windowID, pid:pid), row.rect == w.frame,
-                          PrivacyShield.shared.blockReason(app:app,windowTitle:row.title) == nil
+                          PrivacyShield.shared.blockReason(app:app,windowTitle:row.title) == nil,
+                          PrivacyShield.shared.blockReason(app:app,windowTitle:self.attr(axWin,kAXTitleAttribute) as? String ?? "") == nil
                     else {throw Problem("目标窗口已变化或受隐私保护")}
                     let image = try await SCScreenshotManager.captureImage(contentFilter:filter,configuration:config)
                     try Task.checkCancellation()
-                    return image
+                    return try self.applySecureFieldMask(
+                        to: image,
+                        app: app,
+                        window: axWin,
+                        windowID: w.windowID,
+                        captureBounds: w.frame,
+                        isFullScreen: false
+                    )
                 }
-                let shot: CGImage
-                if let sample, sample.pid == pid, sample.windowID == w.windowID, sample.bounds == w.frame,
+                let read: @MainActor () async throws -> CGImage = {
+                    try await readWithMask().image
+                }
+                let finalShot: CGImage
+                let maskedRects: [CGRect]
+                if let sample, !sample.wasMasked, sample.pid == pid, sample.windowID == w.windowID, sample.bounds == w.frame,
                    sample.title == originalTitle, now()-sample.captured < 0.25,
                    sample.image.width == config.width, sample.image.height == config.height {
-                    shot = sample.image
+                    let rechecked = try applySecureFieldMask(
+                        to: sample.image,
+                        app: app,
+                        window: axWin,
+                        windowID: w.windowID,
+                        captureBounds: w.frame,
+                        isFullScreen: false
+                    )
+                    if rechecked.maskedRects.isEmpty {
+                        finalShot = rechecked.image
+                        maskedRects = []
+                    } else {
+                        // A password field appeared since the cached sample was taken; capture fresh.
+                        let fresh = try await readWithMask()
+                        finalShot = fresh.image
+                        maskedRects = fresh.maskedRects
+                    }
                 } else {
-                    shot = try await read()
+                    let fresh = try await readWithMask()
+                    finalShot = fresh.image
+                    maskedRects = fresh.maskedRects
                 }
                 try Task.checkCancellation()
-                let (data, mime) = try encodeImage(shot)
                 let title = (attr(axWin, kAXTitleAttribute) as? String) ?? w.title ?? ""
                 guard PrivacyShield.shared.blockReason(app:app,windowTitle:title) == nil else {
                     throw Problem("当前窗口受隐私保护")
                 }
+                let (data, mime) = try encodeImage(finalShot)
                 return DesktopSnapshot(
                     app: app,
                     appName: app.localizedName ?? "",
@@ -488,16 +663,17 @@ final class DesktopEngine {
                     windowID: w.windowID,
                     cgRect: w.frame,
                     isFullScreen: false,
-                    cgImage: shot,
-                    imageWidth: shot.width,
-                    imageHeight: shot.height,
+                    cgImage: finalShot,
+                    imageWidth: finalShot.width,
+                    imageHeight: finalShot.height,
                     imageData: data,
                     mimeType: mime,
                     points: points,
                     controlSummary: summary,
                     hits: hits,
                     visibleApps: visibleAppNames(),
-                    sampleWindow: read
+                    sampleWindow: read,
+                    maskedRects: maskedRects
                 )
             }
         }
@@ -506,7 +682,7 @@ final class DesktopEngine {
             throw Problem("未找到可核对的目标窗口，已停止查看")
         }
         // Full-screen capture on the actual display containing the target window (or mouse / active screen),
-        // excluding Groudig's own overlays so the model sees a clean desktop.
+        // excluding Groudig's own overlays and PrivacyShield-blocked apps/windows so the model sees a safe desktop.
         guard let display = selectDisplay(
             from: content.displays,
             windows: content.windows,
@@ -514,25 +690,90 @@ final class DesktopEngine {
             targetWindowRect: targetWindowRect
         ) else { throw Problem("无法获取屏幕画面") }
 
-        let excludedApps = content.applications.filter { $0.processID == selfPID }
-        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+        let targetTitle = (targetAXWindow.flatMap { attr($0, kAXTitleAttribute) as? String }) ?? ""
+        if let blocked = PrivacyShield.shared.blockReason(app: targetApp, windowTitle: targetTitle) {
+            throw Problem(blocked)
+        }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.processIdentifier != selfPID,
+           front.processIdentifier != targetApp?.processIdentifier,
+           let blocked = PrivacyShield.shared.blockReason(app: front, windowTitle: "") {
+            throw Problem(blocked)
+        }
+
+        let blockedApps = content.applications.filter { scApp in
+            if scApp.processID == selfPID { return true }
+            return PrivacyShield.shared.blockReason(
+                appName: scApp.applicationName,
+                bundleID: scApp.bundleIdentifier,
+                windowTitle: ""
+            ) != nil
+        }
+        let blockedPIDs = Set(blockedApps.map(\.processID))
+
+        let titleBlockedWindows = content.windows.filter { w in
+            guard let owner = w.owningApplication, !blockedPIDs.contains(owner.processID) else { return false }
+            guard w.frame.intersects(display.frame) else { return false }
+            return PrivacyShield.shared.blockReason(
+                appName: owner.applicationName,
+                bundleID: owner.bundleIdentifier,
+                windowTitle: w.title ?? ""
+            ) != nil
+        }
+        let titleBlockedWindowIDs = Set(titleBlockedWindows.map(\.windowID))
+
+        let filter: SCContentFilter
+        if titleBlockedWindows.isEmpty {
+            filter = SCContentFilter(display: display, excludingApplications: blockedApps, exceptingWindows: [])
+        } else {
+            let excludedWindows = content.windows.filter { w in
+                guard let pid = w.owningApplication?.processID else { return false }
+                return blockedPIDs.contains(pid) || titleBlockedWindowIDs.contains(w.windowID)
+            }
+            filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+        }
+
+        let additionalWindows: [(pid: pid_t, windowID: CGWindowID, frame: CGRect)] = content.windows.compactMap { w in
+            guard let pid = w.owningApplication?.processID,
+                  !blockedPIDs.contains(pid),
+                  !titleBlockedWindowIDs.contains(w.windowID),
+                  w.windowLayer == 0,
+                  w.frame.width >= 60,
+                  w.frame.height >= 40,
+                  w.frame.intersects(display.frame) else { return nil }
+            return (pid: pid, windowID: w.windowID, frame: w.frame)
+        }
+
         let config = SCStreamConfiguration()
-        let scale = min(1.5, 1440.0 / max(1, max(CGFloat(display.width), CGFloat(display.height))))
+        let scale = min(1.5, 1280.0 / max(1, max(CGFloat(display.width), CGFloat(display.height))))
         config.width = max(1, Int(CGFloat(display.width) * scale))
         config.height = max(1, Int(CGFloat(display.height) * scale))
         config.showsCursor = false
 
         let shot = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         try Task.checkCancellation()
-        let (data, mime) = try encodeImage(shot)
+        let maskedResult = try applySecureFieldMask(
+            to: shot,
+            app: targetApp,
+            window: targetAXWindow,
+            windowID: nil,
+            captureBounds: display.frame,
+            isFullScreen: true,
+            additionalWindows: additionalWindows
+        )
+        let finalShot = maskedResult.image
+        let (data, mime) = try encodeImage(finalShot)
 
         // Also harvest controls from frontmost non-Groudig window into the selected display's CG coordinates.
         var hits = [DesktopHit]()
         var points = [[Int]]()
         var summary = [String]()
-        var title = ""
+        var title = targetTitle
         if let axWin = targetAXWindow {
             title = (attr(axWin, kAXTitleAttribute) as? String) ?? ""
+            guard PrivacyShield.shared.blockReason(app: targetApp, windowTitle: title) == nil else {
+                throw Problem("当前窗口受隐私保护")
+            }
             (hits, points, summary) = (try? await harvestControls(in: axWin, bounds: display.frame)) ?? ([], [], [])
         }
 
@@ -543,15 +784,16 @@ final class DesktopEngine {
             windowID: nil,
             cgRect: display.frame,
             isFullScreen: true,
-            cgImage: shot,
-            imageWidth: shot.width,
-            imageHeight: shot.height,
+            cgImage: finalShot,
+            imageWidth: finalShot.width,
+            imageHeight: finalShot.height,
             imageData: data,
             mimeType: mime,
             points: points,
             controlSummary: summary,
             hits: hits,
-            visibleApps: visibleAppNames()
+            visibleApps: visibleAppNames(),
+            maskedRects: maskedResult.maskedRects
         )
     }
 
@@ -573,9 +815,13 @@ final class DesktopEngine {
             guard let role = attr(node, kAXRoleAttribute) as? String,
                   let shortRole = interactiveRoles[role],
                   let pos = cocoaCenter(of: node) else { continue }
-            guard bounds.contains(pos.cg) else { continue }
-            let text = label(for: node) ?? ""
             let isInput = ["input", "text", "search", "combo"].contains(shortRole)
+            if isInput,
+               SecureFieldMask.isSecureField(role: role, subrole: attr(node, kAXSubroleAttribute) as? String) {
+                continue
+            }
+            guard bounds.contains(pos.cg) else { continue }
+            let text = label(for: node, allowValue: !isInput) ?? ""
             guard !text.isEmpty || isInput else { continue }
             let nx = Int(round(1000.0 * (pos.cg.x - bounds.minX) / max(1, bounds.width)))
             let ny = Int(round(1000.0 * (pos.cg.y - bounds.minY) / max(1, bounds.height)))
@@ -779,6 +1025,36 @@ final class DesktopEngine {
             return
         }
 
+        // Zero-double-click-risk local fallback: only when NO mouse events were posted above,
+        // single unmodified left click on a safe, unmoved interactive AX control.
+        let axPressableRoles: Set<String> = ["btn", "radio", "chk", "tab", "link", "menu", "menuitem", "item"]
+        if !isRight && taps == 1 && modifierFlags.isEmpty,
+           let hit,
+           axPressableRoles.contains(hit.role),
+           SafetyGuard.riskReason(action: "click", detail: label) == nil,
+           SafetyGuard.riskReason(action: "click", detail: hit.label) == nil,
+           let current = cocoaCenter(of: hit.node),
+           hypot(current.cg.x - cgPoint.x, current.cg.y - cgPoint.y) < 3 {
+            var ownerPID: pid_t = 0
+            let ownerOK = (app == nil) || (AXUIElementGetPid(hit.node, &ownerPID) == .success && ownerPID == app!.processIdentifier)
+            let hitWindowTitle: String = {
+                guard let winRef = attr(hit.node, kAXWindowAttribute),
+                      CFGetTypeID(winRef) == AXUIElementGetTypeID() else { return "" }
+                return (attr(winRef as! AXUIElement, kAXTitleAttribute) as? String) ?? ""
+            }()
+            let privacyOK = PrivacyShield.shared.blockReason(app: app, windowTitle: hitWindowTitle) == nil
+            if ownerOK && privacyOK {
+                try Task.checkCancellation()
+                ActionPointer.desktop.setBadge(label: label, pressed: true)
+                ScreenAnnotator.shared.showRipple(at: cocoaPt, secondary: false)
+                defer { ActionPointer.desktop.setBadge(label: label, pressed: false) }
+                if AXUIElementPerformAction(hit.node, kAXPressAction as CFString) == .success {
+                    try await Task.sleep(nanoseconds: 85_000_000)
+                    return
+                }
+            }
+        }
+
         throw Problem("没有可验证的目标窗口，已停止点击")
     }
 
@@ -793,7 +1069,6 @@ final class DesktopEngine {
     ) async throws {
         try Task.checkCancellation()
         let cocoaPt = Self.cocoaPoint(fromCG: cgPoint)
-        ActionPointer.desktop.onStep?(label, 1, 1, cocoaPt)
         try await ActionPointer.desktop.glide(
             from: CGPoint(x: stripFrame.midX, y: stripFrame.minY),
             to: cocoaPt,
@@ -1077,9 +1352,47 @@ final class DesktopEngine {
         return (app.processIdentifier,root,window)
     }
 
+    // Passive capture requires a focused foreground window, even if a manual
+    // task has been granted a temporary exception for this application.
+    func canObserve(_ app:NSRunningApplication,frame:DesktopSnapshot?=nil)->Bool {
+        let shield=PrivacyShield.shared
+        guard !Task.isCancelled,shield.enabled,!shield.isTemporarilyAllowed(bundleID:app.bundleIdentifier),
+              app.isActive,!app.isHidden,!app.isTerminated,app.processIdentifier != getpid(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier==app.processIdentifier,
+              app.bundleIdentifier != "com.apple.loginwindow",AXIsProcessTrusted(),CGPreflightScreenCaptureAccess(),
+              shield.blockReason(app:app,windowTitle:frame?.windowTitle ?? "")==nil else {return false}
+        let root=AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(root,0.15)
+        guard let ref=attr(root,kAXFocusedWindowAttribute),CFGetTypeID(ref)==AXUIElementGetTypeID() else {return false}
+        let window=ref as! AXUIElement
+        let title=attr(window,kAXTitleAttribute) as? String ?? ""
+        guard shield.blockReason(app:app,windowTitle:title)==nil else {return false}
+        if let field=focusedField(root),
+           (attr(field,kAXRoleAttribute) as? String=="AXSecureTextField" ||
+            attr(field,kAXSubroleAttribute) as? String=="AXSecureTextField") {return false}
+        if let frame {
+            guard !frame.isFullScreen,let id=frame.windowID,frame.app?.processIdentifier==app.processIdentifier,
+                  let info=windowInfo(id,pid:app.processIdentifier),info.rect==frame.cgRect,
+                  (title.isEmpty ? info.title:title)==frame.windowTitle,
+                  let destination=try? keyboardDestination(app,id),CFEqual(window,destination.window),
+                  resolveTargetWindow(at:CGPoint(x:info.rect.midX,y:info.rect.midY),preferredApp:app)?.windowID==id
+            else {return false}
+        }
+        return !Task.isCancelled && app.isActive
+    }
+
     private func focusedField(_ root:AXUIElement) -> AXUIElement? {
         guard let ref=attr(root,kAXFocusedUIElementAttribute),CFGetTypeID(ref)==AXUIElementGetTypeID() else {return nil}
-        return (ref as! AXUIElement)
+        var cur = ref as! AXUIElement
+        for _ in 0..<4 {
+            guard (attr(cur,kAXRoleAttribute) as? String) == "AXWebArea",
+                  let inner=attr(cur,kAXFocusedUIElementAttribute),
+                  CFGetTypeID(inner)==AXUIElementGetTypeID() else {break}
+            let next = inner as! AXUIElement
+            if CFEqual(next,cur) {break}
+            cur = next
+        }
+        return cur
     }
 
     private func validField(_ field:AXUIElement, window:AXUIElement, pid:pid_t) -> Bool {
@@ -1092,6 +1405,73 @@ final class DesktopEngine {
         return ["AXTextField","AXTextArea","AXSearchField","AXComboBox"].contains(role)
     }
 
+    private func resolveEditableField(_ candidate:AXUIElement?, window:AXUIElement, pid:pid_t) -> AXUIElement? {
+        var cur = candidate
+        for _ in 0..<5 {
+            guard let el = cur else {return nil}
+            if SecureFieldMask.isSecureField(
+                role: attr(el,kAXRoleAttribute) as? String,
+                subrole: attr(el,kAXSubroleAttribute) as? String
+            ) {return nil}
+            if validField(el,window:window,pid:pid) {return el}
+            guard let parentRef = attr(el,kAXParentAttribute),
+                  CFGetTypeID(parentRef) == AXUIElementGetTypeID() else {return nil}
+            let next = parentRef as! AXUIElement
+            if CFEqual(next,el) {return nil}
+            cur = next
+        }
+        return nil
+    }
+
+    private func readFieldText(_ field:AXUIElement) -> String? {
+        if SecureFieldMask.isSecureField(
+            role: attr(field,kAXRoleAttribute) as? String,
+            subrole: attr(field,kAXSubroleAttribute) as? String
+        ) {return nil}
+        if let value = attr(field,kAXValueAttribute) as? String, !value.isEmpty {
+            return value
+        }
+        if let numChars = attr(field,kAXNumberOfCharactersAttribute) as? Int, numChars > 0 {
+            var range = CFRange(location:0,length:min(numChars,Helium.maxTypeChars + 512))
+            if let axRange = AXValueCreate(.cfRange,&range) {
+                var textRef:CFTypeRef?
+                if AXUIElementCopyParameterizedAttributeValue(
+                    field,
+                    kAXStringForRangeParameterizedAttribute as CFString,
+                    axRange,
+                    &textRef
+                ) == .success, let str = textRef as? String, !str.isEmpty {
+                    return str
+                }
+            }
+        }
+        if let children = attr(field,kAXChildrenAttribute) as? [AXUIElement], !children.isEmpty {
+            var parts = [String]()
+            var total = 0
+            for child in children.prefix(32) {
+                let role = attr(child,kAXRoleAttribute) as? String ?? ""
+                if role == "AXStaticText" || role == "AXTextField" || role == "AXTextArea" {
+                    if let s = attr(child,kAXValueAttribute) as? String, !s.isEmpty {
+                        parts.append(s)
+                        total += s.count
+                        if total >= Helium.maxTypeChars + 512 {break}
+                    }
+                }
+            }
+            if !parts.isEmpty {return parts.joined(separator:"\n")}
+        }
+        return attr(field,kAXValueAttribute) as? String
+    }
+
+    private func fieldTextVerified(_ field:AXUIElement, expected text:String, old:String?, clearFirst:Bool, usedDirect:Bool) -> Bool {
+        guard let value = readFieldText(field) else {return false}
+        if clearFirst {
+            return value == text || value.trimmingCharacters(in:.whitespacesAndNewlines) == text.trimmingCharacters(in:.whitespacesAndNewlines)
+        }
+        if text.isEmpty {return true}
+        return value.contains(text) && (value != old || usedDirect)
+    }
+
     func performType(
         text: String,
         at cgPoint: CGPoint?,
@@ -1100,16 +1480,26 @@ final class DesktopEngine {
         windowID: CGWindowID? = nil,
         clearFirst: Bool,
         submit: Bool,
-        stripFrame: NSRect
+        stripFrame: NSRect,
+        requireEmptyFocus: Bool = false
     ) async throws {
         let dest=try keyboardDestination(app,windowID)
-        var field=hit?.node
-        if field == nil, let point=cgPoint {
+        var rawCandidate=hit?.node
+        if rawCandidate == nil, let point=cgPoint {
             var element:AXUIElement?
             AXUIElementCopyElementAtPosition(dest.root,Float(point.x),Float(point.y),&element)
-            field=element
+            rawCandidate=element
         }
-        if cgPoint == nil && field == nil {field=focusedField(dest.root)}
+        if cgPoint == nil && rawCandidate == nil {rawCandidate=focusedField(dest.root)}
+        var field=resolveEditableField(rawCandidate,window:dest.window,pid:dest.pid)
+        var clickedToFocus = false
+        if field == nil, !requireEmptyFocus, let point = cgPoint {
+            // Electron/Web inputs often expose placeholder AXStaticText or AXGroup until clicked.
+            try await performClick(at:point,app:app,hit:hit,windowID:windowID,label:"输入",stripFrame:stripFrame)
+            clickedToFocus = true
+            try await Task.sleep(nanoseconds:50_000_000)
+            field = resolveEditableField(focusedField(dest.root),window:dest.window,pid:dest.pid)
+        }
         guard let field,validField(field,window:dest.window,pid:dest.pid) else {
             throw Problem("无法确认可编辑的普通输入框，已停止输入")
         }
@@ -1120,50 +1510,99 @@ final class DesktopEngine {
                 throw Problem("输入框已变化，已停止发送按键")
             }
         }
-        if let point=cgPoint,submit || !clearFirst {
+        if requireEmptyFocus {
+            guard !submit,!clearFirst,hit != nil,app?.isActive==true else {throw Problem("预判输入目标已变化")}
+        } else if !clickedToFocus, let point=cgPoint, submit || !clearFirst {
             try await performClick(at:point,app:app,hit:hit,windowID:windowID,label:"输入",stripFrame:stripFrame)
+            clickedToFocus = true
         }
-        try verify(submit)
-        let old=attr(field,kAXValueAttribute) as? String
+        try verify(submit || requireEmptyFocus)
+        let old=readFieldText(field)
+        if requireEmptyFocus && (old ?? "") != "" {throw Problem("输入框已有内容，已停止预判输入")}
         let key=clearFirst ? kAXValueAttribute : kAXSelectedTextAttribute
         var writable=DarwinBoolean(false)
         let direct=AXUIElementIsAttributeSettable(field,key as CFString,&writable) == .success && writable.boolValue
+        var verified = false
         if clearFirst || !text.isEmpty {
-            if direct {
-                guard AXUIElementSetAttributeValue(field,key as CFString,text as CFString) == .success else {
-                    throw Problem("目标应用拒绝后台输入，已停止")
+            // Tier 1: Direct AX write (instant on native AppKit controls).
+            // Verify immediately because Electron/WebView often returns `.success` without mutating state.
+            if direct && AXUIElementSetAttributeValue(field,key as CFString,text as CFString) == .success {
+                try await Task.sleep(nanoseconds:45_000_000)
+                if fieldTextVerified(field,expected:text,old:old,clearFirst:clearFirst,usedDirect:true) {
+                    verified = true
                 }
-            } else {
+            }
+            func typeViaEvents(foregroundSession:Bool) async throws {
+                if !clickedToFocus, !requireEmptyFocus, let point = cgPoint,
+                   focusedField(dest.root).map({ CFEqual($0, field) }) != true {
+                    try await performClick(at: point, app: app, hit: hit, windowID: windowID, label: "输入", stripFrame: stripFrame)
+                    clickedToFocus = true
+                }
+                if foregroundSession {
+                    guard app?.isActive == true,
+                          NSWorkspace.shared.frontmostApplication?.processIdentifier == dest.pid else {
+                        return
+                    }
+                }
                 try verify(true)
                 if clearFirst {
-                    try await performHotkey("cmd+a",app:app,windowID:windowID)
+                    try await sendKeys(pid:dest.pid,code:0x00,flags:.maskCommand,foregroundSession:foregroundSession)
                     try verify(true)
-                    guard let old,old.isEmpty || (attr(field,kAXSelectedTextAttribute) as? String)==old else {
-                        throw Problem("未确认已选中原文，已停止输入")
+                    let currentOld = readFieldText(field) ?? ""
+                    if text.isEmpty && !currentOld.isEmpty {
+                        try await sendKeys(pid:dest.pid,code:0x33,foregroundSession:foregroundSession)
+                        return
                     }
-                    if text.isEmpty && !old.isEmpty {try await performHotkey("delete",app:app,windowID:windowID)}
                 }
-                // Split at Character boundaries so a surrogate pair is never separated.
+                // Split at Character boundaries; use smaller chunks on foreground TSM session for Electron/WebKit reliability.
+                let chunkLimit = foregroundSession ? 4 : 16
                 var chunk=[UniChar]()
                 for char in text {
-                    let units=Array(String(char).utf16)
-                    if chunk.count+units.count>16 && !chunk.isEmpty {
+                    if char == "\n" {
+                        if !chunk.isEmpty {
+                            try verify(true)
+                            try await sendKeys(pid:dest.pid,code:0,unicode:chunk,foregroundSession:foregroundSession)
+                            chunk.removeAll(keepingCapacity:true)
+                        }
                         try verify(true)
-                        try await sendKeys(pid:dest.pid,code:0,unicode:chunk)
+                        try await sendKeys(pid:dest.pid,code:0x24,foregroundSession:foregroundSession)
+                        continue
+                    }
+                    let units=Array(String(char).utf16)
+                    if chunk.count+units.count>chunkLimit && !chunk.isEmpty {
+                        try verify(true)
+                        try await sendKeys(pid:dest.pid,code:0,unicode:chunk,foregroundSession:foregroundSession)
                         chunk.removeAll(keepingCapacity:true)
                     }
                     chunk.append(contentsOf:units)
                 }
                 if !chunk.isEmpty {
                     try verify(true)
-                    try await sendKeys(pid:dest.pid,code:0,unicode:chunk)
+                    try await sendKeys(pid:dest.pid,code:0,unicode:chunk,foregroundSession:foregroundSession)
                 }
             }
-            try await Task.sleep(nanoseconds:65_000_000)
-            try verify(submit)
-            guard let value=attr(field,kAXValueAttribute) as? String,
-                  clearFirst ? value==text : value.contains(text) && (value != old || direct)
-            else {throw Problem("未能核实输入结果，已停止后续操作")}
+            // Tier 2: Background PID-routed Unicode key events.
+            if !verified {
+                try await typeViaEvents(foregroundSession:false)
+                try await Task.sleep(nanoseconds:65_000_000)
+                try verify(submit)
+                if fieldTextVerified(field,expected:text,old:old,clearFirst:clearFirst,usedDirect:false) {
+                    verified = true
+                }
+            }
+            // Tier 3: Foreground session event tap (still 0 mouse move, 0 clipboard, strict verify(true) per chunk)
+            // for Electron / Chromium / WebKit inputs that ignore direct AX writes and postToPid Unicode events.
+            if !verified, !requireEmptyFocus,
+               app?.isActive == true,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier == dest.pid {
+                try await typeViaEvents(foregroundSession:true)
+                try await Task.sleep(nanoseconds:90_000_000)
+                try verify(submit)
+                if fieldTextVerified(field,expected:text,old:old,clearFirst:clearFirst,usedDirect:false) {
+                    verified = true
+                }
+            }
+            guard verified else {throw Problem("未能核实输入结果，已停止后续操作")}
         }
         if submit {
             try verify(true)
@@ -1171,10 +1610,13 @@ final class DesktopEngine {
         }
     }
 
-    private func sendKeys(pid:pid_t,code:CGKeyCode,flags:CGEventFlags=[],unicode:[UniChar]=[]) async throws {
+    private func sendKeys(pid:pid_t,code:CGKeyCode,flags:CGEventFlags=[],unicode:[UniChar]=[],foregroundSession:Bool=false) async throws {
         try Task.checkCancellation()
-        guard let down=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:true),
-              let up=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:false) else {throw Problem("无法创建键盘事件")}
+        let source = CGEventSource(stateID: .privateState)
+        source?.userData = GlobalHotkeys.syntheticTag
+        source?.localEventsSuppressionInterval = 0
+        guard let down=CGEvent(keyboardEventSource:source,virtualKey:code,keyDown:true),
+              let up=CGEvent(keyboardEventSource:source,virtualKey:code,keyDown:false) else {throw Problem("无法创建键盘事件")}
         for event in [down,up] {
             event.flags=flags
             event.setIntegerValueField(.eventSourceUserData,value:GlobalHotkeys.syntheticTag)
@@ -1182,36 +1624,61 @@ final class DesktopEngine {
                 unicode.withUnsafeBufferPointer {event.keyboardSetUnicodeString(stringLength:$0.count,unicodeString:$0.baseAddress!)}
             }
         }
-        down.postToPid(pid)
-        // Always pair a key-down, including on cancellation.
-        up.postToPid(pid)
-        try await Task.sleep(nanoseconds:unicode.isEmpty ? 65_000_000 : 14_000_000)
+        if foregroundSession {
+            down.post(tap:.cgAnnotatedSessionEventTap)
+            try? await Task.sleep(nanoseconds:4_000_000)
+            up.post(tap:.cgAnnotatedSessionEventTap)
+        } else {
+            down.postToPid(pid)
+            // Always pair a key-down, including on cancellation.
+            up.postToPid(pid)
+        }
+        try await Task.sleep(nanoseconds:unicode.isEmpty ? 65_000_000 : (foregroundSession ? 18_000_000 : 14_000_000))
     }
 
     func performHotkey(_ combo: String, app:NSRunningApplication?, windowID:CGWindowID?) async throws {
         try Task.checkCancellation()
-        let parts = combo.lowercased()
-            .replacingOccurrences(of: " ", with: "")
-            .split(separator: "+")
-            .map(String.init)
-        guard let keyName = parts.last else { throw Problem("快捷键无效：" + combo) }
-
-        var flags: CGEventFlags = []
-        for mod in parts.dropLast() {
-            switch mod {
-            case "cmd", "command", "meta", "⌘": flags.insert(.maskCommand)
-            case "ctrl", "control", "⌃": flags.insert(.maskControl)
-            case "opt", "option", "alt", "⌥": flags.insert(.maskAlternate)
-            case "shift", "⇧": flags.insert(.maskShift)
-            default: throw Problem("不支持的修饰键：" + mod)
-            }
-        }
-
-        guard let code = Self.keyCodeMap[keyName] else {
-            throw Problem("不支持的按键：" + keyName)
+        let hotkey: SafetyGuard.CanonicalHotkey
+        switch SafetyGuard.parseHotkey(combo) {
+        case .success(let parsed):
+            hotkey = parsed
+        case .failure(let error):
+            throw error
         }
         let dest=try keyboardDestination(app,windowID)
-        try await sendKeys(pid:dest.pid,code:code,flags:flags)
+        try await sendKeys(pid:dest.pid,code:hotkey.keyCode,flags:hotkey.cgEventFlags)
+    }
+
+    // A wheel event posted directly to a process may arrive with no local
+    // window coordinates. Prefer an addressable scrollbar under our own cursor.
+    private func scrollBar(at point:CGPoint,app:NSRunningApplication?,windowID:CGWindowID?,
+                           horizontal:Bool,delta:Double) throws -> Bool {
+        guard let dest=try? keyboardDestination(app,windowID) else {return false}
+        var element:AXUIElement?
+        guard AXUIElementCopyElementAtPosition(dest.root,Float(point.x),Float(point.y),&element) == .success else {return false}
+        for _ in 0..<12 {
+            guard let node=element,let window=attr(node,kAXWindowAttribute),CFEqual(window,dest.window) else {return false}
+            if attr(node,kAXRoleAttribute) as? String == kAXScrollAreaRole {
+                let key=horizontal ? kAXHorizontalScrollBarAttribute:kAXVerticalScrollBarAttribute
+                guard let ref=attr(node,key),CFGetTypeID(ref)==AXUIElementGetTypeID() else {return false}
+                let bar=ref as! AXUIElement
+                var writable=DarwinBoolean(false),owner:pid_t=0
+                guard AXUIElementGetPid(bar,&owner) == .success,owner==dest.pid,
+                      attr(bar,kAXRoleAttribute) as? String == kAXScrollBarRole,
+                      let old=attr(bar,kAXValueAttribute) as? Double,(0...1).contains(old),
+                      AXUIElementIsAttributeSettable(bar,kAXValueAttribute as CFString,&writable) == .success,
+                      writable.boolValue else {return false}
+                let value=min(1,max(0,old+delta))
+                guard value != old else {throw Problem("已到滚动区域边界，未继续滚动")}
+                try Task.checkCancellation()
+                guard AXUIElementSetAttributeValue(bar,kAXValueAttribute as CFString,NSNumber(value:value)) == .success
+                else {throw Problem("目标窗口拒绝了滚动操作")}
+                return true
+            }
+            guard let parent=attr(node,kAXParentAttribute),CFGetTypeID(parent)==AXUIElementGetTypeID() else {return false}
+            element=(parent as! AXUIElement)
+        }
+        return false
     }
 
     func performScroll(
@@ -1242,6 +1709,12 @@ final class DesktopEngine {
 
         // Deliver scroll directly to the target process & window at cgPoint without moving the hardware mouse.
         if let target = resolveTargetWindow(at: cgPoint, preferredApp: app, preferredWindowID: windowID) {
+            SecureFieldMask.shared.invalidateCache(for: target.pid)
+            if try scrollBar(at:cgPoint,app:app,windowID:target.windowID,horizontal:dx != 0,
+                             delta:Double(-dx-dy) * min(0.24,Double(clamped)*0.035)) {
+                try await Task.sleep(nanoseconds:85_000_000)
+                return
+            }
             for _ in 0..<ticks {
                 try Task.checkCancellation()
                 if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy * stepLines, wheel2: dx * stepLines, wheel3: 0) {
@@ -1325,16 +1798,5 @@ final class DesktopEngine {
         throw Problem("没有可验证的目标窗口，已停止拖动")
     }
 
-    private static let keyCodeMap: [String: CGKeyCode] = [
-        "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
-        "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
-        "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28,
-        "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36, "enter": 36,
-        "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44, "n": 45,
-        "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50, "delete": 51, "backspace": 51,
-        "escape": 53, "esc": 53, "forwarddelete": 117, "home": 115, "end": 119,
-        "pageup": 116, "pagedown": 121, "left": 123, "right": 124, "down": 125, "up": 126,
-        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
-        "f9": 101, "f10": 109, "f11": 103, "f12": 111
-    ]
+    private static let keyCodeMap: [String: CGKeyCode] = SafetyGuard.keyCodeMap
 }

@@ -57,7 +57,7 @@ enum VisualGrounding {
     // MARK: Public API
 
     /// Renders clean numbered Set-of-Mark badges and faint `0..1000` top/left edge tick rulers
-    /// onto an offscreen copy of `image`, then encodes as JPEG (`0.76`) with PNG fallback.
+    /// onto an offscreen copy of `image`, then encodes as JPEG (`0.68`) with PNG fallback.
     ///
     /// - Parameters:
     ///   - image: Captured window or screen `CGImage`.
@@ -71,7 +71,7 @@ enum VisualGrounding {
         roles: [String] = []
     ) throws -> (data: Data, mimeType: String) {
         let annotated = try renderSetOfMarkImage(image: image, bounds: bounds, points: points, roles: roles)
-        return try encodeImage(annotated, jpegQuality: 0.76)
+        return try encodeImage(annotated, jpegQuality: 0.68)
     }
 
     /// Renders Set-of-Mark badges and edge rulers onto a new offscreen `CGImage`.
@@ -813,6 +813,384 @@ enum VisualGrounding {
     }
 }
 
+// MARK: - Dense Luma Frame Gate
+
+/// Dense 256×160 center-sampled luma change gate with a sticky baseline.
+///
+/// Only updates its stored baseline when a frame reports a change exceeding `threshold`,
+/// so gradual or tiny successive updates (e.g. typed characters, badge/caret edits)
+/// accumulate instead of disappearing into heartbeats.
+struct FrameGate: Sendable, Equatable {
+    static let gridWidth = 256
+    static let gridHeight = 160
+    static let cellCount = gridWidth * gridHeight
+    static let defaultThreshold = 6
+
+    /// Per-cell luma delta threshold (`0...255`). Cells with `|cur - prev| > threshold` count as changed.
+    let threshold: Int
+
+    private var last: [UInt8]?
+    private var lastWidth: Int = 0
+    private var lastHeight: Int = 0
+
+    init(threshold: Int = Self.defaultThreshold) {
+        self.threshold = max(0, threshold)
+    }
+
+    /// Whether a baseline frame is currently stored.
+    var hasBaseline: Bool { last != nil }
+
+    /// Clears the stored baseline so the next frame is treated as an initial full-frame update.
+    mutating func reset() {
+        last = nil
+        lastWidth = 0
+        lastHeight = 0
+    }
+
+    /// Feeds a `256 × 160` center-sampled luma grid together with its source frame size `(width, height)`.
+    ///
+    /// - Returns:
+    ///   - Full frame rect `(0, 0, width, height)` on the first frame or when dimensions change.
+    ///   - Tight bounding rect (in source frame coordinates) of all cells whose luma delta exceeds `threshold`.
+    ///   - `nil` when unchanged, preserving the sticky baseline without overwriting `last`.
+    mutating func feed(_ grid: [UInt8], width: Int, height: Int) -> CGRect? {
+        guard grid.count == Self.cellCount, width > 0, height > 0 else { return nil }
+        guard let prev = last, lastWidth == width, lastHeight == height else {
+            last = grid
+            lastWidth = width
+            lastHeight = height
+            return CGRect(x: 0, y: 0, width: width, height: height)
+        }
+
+        guard let bounds = Self.changedCellBounds(from: prev, to: grid, threshold: threshold) else {
+            // Sticky baseline: never overwrite `last` when no cell exceeded `threshold`.
+            return nil
+        }
+
+        last = grid
+        return Self.pixelRect(
+            minX: bounds.minX,
+            minY: bounds.minY,
+            maxX: bounds.maxX,
+            maxY: bounds.maxY,
+            width: width,
+            height: height
+        )
+    }
+
+    /// Center-samples `image` into a `256 × 160` luma grid and feeds it to the gate.
+    mutating func feed(_ image: CGImage) -> CGRect? {
+        guard let grid = Self.sampleLumaGrid(from: image) else { return nil }
+        return feed(grid, width: image.width, height: image.height)
+    }
+
+    /// Center-samples 32-bit BGRA pixel bytes into a `256 × 160` luma grid and feeds it to the gate.
+    mutating func feed(bgra: [UInt8], width: Int, height: Int, bytesPerRow: Int? = nil) -> CGRect? {
+        guard let grid = Self.sampleLumaGrid(bgra: bgra, width: width, height: height, bytesPerRow: bytesPerRow) else {
+            return nil
+        }
+        return feed(grid, width: width, height: height)
+    }
+
+    /// Center-samples a `256 × 160` luma grid from a 32-bit BGRA byte array (top-left origin).
+    static func sampleLumaGrid(
+        bgra: [UInt8],
+        width: Int,
+        height: Int,
+        bytesPerRow: Int? = nil
+    ) -> [UInt8]? {
+        guard width > 0, height > 0 else { return nil }
+        let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !rowOverflow else { return nil }
+        let stride = bytesPerRow ?? rowBytes
+        guard let required = Self.requiredByteCount(width: width, height: height, bytesPerRow: stride),
+              bgra.count >= required else { return nil }
+        return bgra.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return nil }
+            return sampleLumaGrid(
+                pixels: base,
+                width: width,
+                height: height,
+                bytesPerRow: stride,
+                rOffset: 2,
+                gOffset: 1,
+                bOffset: 0
+            )
+        }
+    }
+
+    /// Center-samples a `256 × 160` luma grid from a raw 32-bit BGRA byte pointer (top-left origin)
+    /// with explicit `byteCount` bounds validation.
+    static func sampleLumaGrid(
+        bgraPointer base: UnsafePointer<UInt8>,
+        byteCount: Int,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) -> [UInt8]? {
+        guard byteCount > 0,
+              let required = Self.requiredByteCount(width: width, height: height, bytesPerRow: bytesPerRow),
+              byteCount >= required else { return nil }
+        return sampleLumaGrid(
+            pixels: base,
+            width: width,
+            height: height,
+            bytesPerRow: bytesPerRow,
+            rOffset: 2,
+            gOffset: 1,
+            bOffset: 0
+        )
+    }
+
+    /// Center-samples a `256 × 160` luma grid from a 32-bit BGRA buffer pointer (top-left origin).
+    static func sampleLumaGrid(
+        bgraBuffer: UnsafeBufferPointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int? = nil
+    ) -> [UInt8]? {
+        guard let base = bgraBuffer.baseAddress, width > 0, height > 0 else { return nil }
+        let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !rowOverflow else { return nil }
+        let stride = bytesPerRow ?? rowBytes
+        return sampleLumaGrid(
+            bgraPointer: base,
+            byteCount: bgraBuffer.count,
+            width: width,
+            height: height,
+            bytesPerRow: stride
+        )
+    }
+
+    /// Center-samples a `256 × 160` luma grid from `image` (top-left origin).
+    static func sampleLumaGrid(from image: CGImage) -> [UInt8]? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
+
+        // Fast zero-copy path for standard 8-bit 4-channel premultiplied/opaque RGB images.
+        // Straight-alpha images (.first/.last) fall back to premultiplied CGContext rendering
+        // so invisible transparent RGB values do not skew sampled luma.
+        if image.bitsPerComponent == 8,
+           image.bitsPerPixel == 32,
+           image.colorSpace?.model == .rgb,
+           !image.bitmapInfo.contains(.floatComponents),
+           let offsets = channelOffsets(bitmapInfo: image.bitmapInfo, alphaInfo: image.alphaInfo),
+           let data = image.dataProvider?.data,
+           let base = CFDataGetBytePtr(data) {
+            let bytesPerRow = image.bytesPerRow
+            if let required = Self.requiredByteCount(width: width, height: height, bytesPerRow: bytesPerRow),
+               CFDataGetLength(data) >= required {
+                return sampleLumaGrid(
+                    pixels: base,
+                    width: width,
+                    height: height,
+                    bytesPerRow: bytesPerRow,
+                    rOffset: offsets.r,
+                    gOffset: offsets.g,
+                    bOffset: offsets.b
+                )
+            }
+        }
+
+        // Fallback: render into an sRGB BGRA buffer at 256×160 using nearest-neighbor center sampling.
+        let gw = Self.gridWidth
+        let gh = Self.gridHeight
+        var buffer = [UInt8](repeating: 0, count: gw * gh * 4)
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        let ok: Bool = buffer.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                      data: base,
+                      width: gw,
+                      height: gh,
+                      bitsPerComponent: 8,
+                      bytesPerRow: gw * 4,
+                      space: space,
+                      bitmapInfo: bitmapInfo
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .none
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: gw, height: gh))
+            return true
+        }
+        guard ok else { return nil }
+        return sampleLumaGrid(bgra: buffer, width: gw, height: gh, bytesPerRow: gw * 4)
+    }
+
+    // MARK: Grid Helpers
+
+    fileprivate struct CellBounds {
+        let minX: Int
+        let minY: Int
+        let maxX: Int
+        let maxY: Int
+    }
+
+    fileprivate static func changedCellBounds(
+        from prev: [UInt8],
+        to cur: [UInt8],
+        threshold: Int
+    ) -> CellBounds? {
+        guard prev.count == Self.cellCount, cur.count == Self.cellCount else { return nil }
+        let gw = Self.gridWidth
+        let gh = Self.gridHeight
+        var minX = gw
+        var minY = gh
+        var maxX = -1
+        var maxY = -1
+
+        cur.withUnsafeBufferPointer { curBuf in
+            prev.withUnsafeBufferPointer { prevBuf in
+                guard let curPtr = curBuf.baseAddress, let prevPtr = prevBuf.baseAddress else { return }
+                for gy in 0..<gh {
+                    let rowBase = gy * gw
+                    for gx in 0..<gw {
+                        let idx = rowBase + gx
+                        let delta = abs(Int(curPtr[idx]) - Int(prevPtr[idx]))
+                        if delta > threshold {
+                            if gx < minX { minX = gx }
+                            if gx > maxX { maxX = gx }
+                            if gy < minY { minY = gy }
+                            if gy > maxY { maxY = gy }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard maxX >= minX, maxY >= minY else { return nil }
+        return CellBounds(minX: minX, minY: minY, maxX: maxX, maxY: maxY)
+    }
+
+    static func pixelRect(minX: Int, minY: Int, maxX: Int, maxY: Int, width: Int, height: Int) -> CGRect {
+        guard width > 0, height > 0 else { return .zero }
+        let clampedMinX = max(0, min(Self.gridWidth - 1, minX))
+        let clampedMinY = max(0, min(Self.gridHeight - 1, minY))
+        let clampedMaxX = max(clampedMinX, min(Self.gridWidth - 1, maxX))
+        let clampedMaxY = max(clampedMinY, min(Self.gridHeight - 1, maxY))
+
+        let gw = CGFloat(Self.gridWidth)
+        let gh = CGFloat(Self.gridHeight)
+        let w = CGFloat(width)
+        let h = CGFloat(height)
+
+        let x0 = max(0, min(w - 1, (CGFloat(clampedMinX) * w / gw).rounded(.down)))
+        let y0 = max(0, min(h - 1, (CGFloat(clampedMinY) * h / gh).rounded(.down)))
+        let x1 = max(x0 + 1, min(w, (CGFloat(clampedMaxX + 1) * w / gw).rounded(.up)))
+        let y1 = max(y0 + 1, min(h, (CGFloat(clampedMaxY + 1) * h / gh).rounded(.up)))
+        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+    }
+
+    private static func requiredByteCount(width: Int, height: Int, bytesPerRow: Int) -> Int? {
+        guard width > 0, height > 0, bytesPerRow > 0 else { return nil }
+        let (rowBytes, rowOverflow) = width.multipliedReportingOverflow(by: 4)
+        guard !rowOverflow, bytesPerRow >= rowBytes else { return nil }
+        let (prevRowsBytes, mulOverflow) = (height - 1).multipliedReportingOverflow(by: bytesPerRow)
+        guard !mulOverflow else { return nil }
+        let (required, addOverflow) = prevRowsBytes.addingReportingOverflow(rowBytes)
+        guard !addOverflow else { return nil }
+        return required
+    }
+
+    private static func centerSampleIndex(cell: Int, gridSpan: Int, sourceSpan: Int) -> Int {
+        // Compute floor(((2*cell + 1) * sourceSpan) / (2 * gridSpan)) without Int overflow.
+        let numFactor = cell * 2 + 1
+        let denom = gridSpan * 2
+        let (q, r) = sourceSpan.quotientAndRemainder(dividingBy: denom)
+        let (qPart, qOverflow) = q.multipliedReportingOverflow(by: numFactor)
+        guard !qOverflow else { return sourceSpan - 1 }
+        let (rPart, rOverflow) = r.multipliedReportingOverflow(by: numFactor)
+        guard !rOverflow else { return sourceSpan - 1 }
+        let (idx, addOverflow) = qPart.addingReportingOverflow(rPart / denom)
+        guard !addOverflow else { return sourceSpan - 1 }
+        return max(0, min(sourceSpan - 1, idx))
+    }
+
+    private static func sampleLumaGrid(
+        pixels base: UnsafePointer<UInt8>,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int,
+        rOffset: Int,
+        gOffset: Int,
+        bOffset: Int
+    ) -> [UInt8]? {
+        guard requiredByteCount(width: width, height: height, bytesPerRow: bytesPerRow) != nil else {
+            return nil
+        }
+        let gw = Self.gridWidth
+        let gh = Self.gridHeight
+        var xs = [Int](repeating: 0, count: gw)
+        for gx in 0..<gw {
+            let sx = centerSampleIndex(cell: gx, gridSpan: gw, sourceSpan: width)
+            let (byteOffset, overflow) = sx.multipliedReportingOverflow(by: 4)
+            guard !overflow else { return nil }
+            xs[gx] = byteOffset
+        }
+
+        var grid = [UInt8](repeating: 0, count: gw * gh)
+        var failed = false
+        grid.withUnsafeMutableBufferPointer { dst in
+            xs.withUnsafeBufferPointer { xOffsets in
+                guard let dstBase = dst.baseAddress, let xPtr = xOffsets.baseAddress else {
+                    failed = true
+                    return
+                }
+                for gy in 0..<gh {
+                    let sy = centerSampleIndex(cell: gy, gridSpan: gh, sourceSpan: height)
+                    let (rowByteOffset, rowOverflow) = sy.multipliedReportingOverflow(by: bytesPerRow)
+                    guard !rowOverflow else {
+                        failed = true
+                        return
+                    }
+                    let rowPtr = base.advanced(by: rowByteOffset)
+                    let dstRow = dstBase.advanced(by: gy * gw)
+                    for gx in 0..<gw {
+                        let px = rowPtr.advanced(by: xPtr[gx])
+                        let r = Int(px[rOffset])
+                        let g = Int(px[gOffset])
+                        let b = Int(px[bOffset])
+                        dstRow[gx] = UInt8((77 * r + 150 * g + 29 * b) >> 8)
+                    }
+                }
+            }
+        }
+        return failed ? nil : grid
+    }
+
+    private static func channelOffsets(
+        bitmapInfo: CGBitmapInfo,
+        alphaInfo: CGImageAlphaInfo
+    ) -> (r: Int, g: Int, b: Int)? {
+        let order = bitmapInfo.intersection(.byteOrderMask)
+        switch order {
+        case .byteOrder32Little:
+            switch alphaInfo {
+            case .premultipliedFirst, .noneSkipFirst:
+                return (r: 2, g: 1, b: 0) // BGRA
+            case .premultipliedLast, .noneSkipLast:
+                return (r: 3, g: 2, b: 1) // ABGR
+            default:
+                return nil
+            }
+        case .byteOrder32Big, CGBitmapInfo(rawValue: 0):
+            switch alphaInfo {
+            case .premultipliedLast, .noneSkipLast:
+                return (r: 0, g: 1, b: 2) // RGBA
+            case .premultipliedFirst, .noneSkipFirst:
+                return (r: 1, g: 2, b: 3) // ARGB
+            default:
+                return nil
+            }
+        default:
+            return nil
+        }
+    }
+}
+
 // MARK: - Perceptual Frame Fingerprint & Diff Monitor
 
 /// A small sRGB grid retains color changes even when brightness stays constant.
@@ -822,6 +1200,8 @@ struct FrameFingerprint: Sendable, Equatable {
 
     /// Top-left origin, four bytes per pixel. Skip alpha in comparisons.
     let rgba: [UInt8]
+    /// Dense 256×160 center-sampled luma grid (top-left origin) for fine-grained localized change checks.
+    let lumaGrid: [UInt8]
     let timestamp: Double
     let sourceWidth: Int
     let sourceHeight: Int
@@ -850,6 +1230,7 @@ struct FrameFingerprint: Sendable, Equatable {
         }
         guard ok else { return nil }
         self.rgba = buffer
+        self.lumaGrid = FrameGate.sampleLumaGrid(from: image) ?? []
         self.timestamp = timestamp
         self.sourceWidth = image.width
         self.sourceHeight = image.height
@@ -872,6 +1253,9 @@ enum FrameMonitor {
     /// Minimum per-channel delta (out of 255) counted as a changed pixel,
     /// filtering out subpixel antialiasing and minor compression jitter.
     private static let pixelChangeThreshold = 12
+    /// Stricter luma delta threshold used by the secondary high-resolution fallback in `changedRegion`
+    /// so compression jitter and subtle noise never falsely trigger `isMeaningfulChange`.
+    private static let secondaryLumaThreshold = 18
 
     /// Creates a color fingerprint from `image`.
     static func fingerprint(of image: CGImage) -> FrameFingerprint? {
@@ -886,16 +1270,31 @@ enum FrameMonitor {
     }
 
     /// Computes a `0.0...1.0` perceptual difference score inside `normRect`.
-    /// Accepts `0...1000` normalized rectangles (matching `DesktopSnapshot` and `ZoomRegion`),
-    /// and automatically adapts unit `0.0...1.0` rectangles when `maxX <= 1` and `maxY <= 1`.
+    /// Accepts `0...1000` normalized rectangles (matching `DesktopSnapshot` and `ZoomRegion`).
+    /// Only adapts fractional unit `0.0...1.0` rectangles when at least one coordinate/extent is strictly fractional (`< 1.0` and `!= 0.0`),
+    /// so integer `0...1000` rects such as `(0, 0, 1, 1)` are never misclassified as full-frame unit space.
     static func regionDiffScore(
         from before: FrameFingerprint,
         to after: FrameFingerprint,
         normRect: CGRect
     ) -> Double {
+        guard !normRect.isNull,
+              !normRect.isInfinite,
+              !normRect.isEmpty,
+              normRect.minX.isFinite,
+              normRect.minY.isFinite,
+              normRect.maxX.isFinite,
+              normRect.maxY.isFinite else {
+            return 0.0
+        }
         let size = FrameFingerprint.gridSize
-        let isUnitSpace = normRect.minX >= 0 && normRect.minY >= 0 && normRect.maxX <= 1.0 && normRect.maxY <= 1.0
-        let denom: CGFloat = isUnitSpace ? 1.0 : 1000.0
+        let withinUnitBounds = normRect.minX >= 0 && normRect.minY >= 0 && normRect.maxX <= 1.0 && normRect.maxY <= 1.0
+        let hasFractionalUnitCoord =
+            (normRect.minX > 0 && normRect.minX < 1.0) ||
+            (normRect.minY > 0 && normRect.minY < 1.0) ||
+            (normRect.width > 0 && normRect.width < 1.0) ||
+            (normRect.height > 0 && normRect.height < 1.0)
+        let denom: CGFloat = (withinUnitBounds && hasFractionalUnitCoord) ? 1.0 : 1000.0
 
         let fx0 = min(1.0, max(0.0, normRect.minX / denom))
         let fy0 = min(1.0, max(0.0, normRect.minY / denom))
@@ -945,9 +1344,25 @@ enum FrameMonitor {
             return "局部已更新，范围 [\(Int(region.minX)),\(Int(region.minY)),\(Int(region.maxX)),\(Int(region.maxY))]"
         }
         if global >= 0.014 || focus >= 0.045 {
+            if let fine = fineChangedRegion(from: before, to: after) {
+                return "局部已更新，范围 [\(Int(fine.minX)),\(Int(fine.minY)),\(Int(fine.maxX)),\(Int(fine.maxY))]"
+            }
             return "局部已更新"
         }
         return "画面几乎无变化"
+    }
+
+    private static let maxSettleWaitSeconds: TimeInterval = 60.0
+
+    private static func sanitizeDuration(_ value: TimeInterval, default defaultValue: TimeInterval, min minValue: TimeInterval = 0.0, max maxValue: TimeInterval = maxSettleWaitSeconds) -> TimeInterval {
+        guard value.isFinite else { return defaultValue }
+        return Swift.min(maxValue, Swift.max(minValue, value))
+    }
+
+    private static func nanoseconds(for seconds: TimeInterval) -> UInt64 {
+        let clamped = sanitizeDuration(seconds, default: 0.0, min: 0.0, max: maxSettleWaitSeconds)
+        guard clamped > 0 else { return 0 }
+        return UInt64((clamped * 1_000_000_000.0).rounded())
     }
 
     /// Polls `capture` until consecutive frames settle below `settleThreshold` or `maxWait` elapses.
@@ -962,9 +1377,15 @@ enum FrameMonitor {
         focusRect: CGRect? = nil,
         capture: @MainActor () async throws -> CGImage?
     ) async throws -> FrameSettleResult {
+        let safeMaxWait = sanitizeDuration(maxWait, default: 2.4, min: 0.0, max: maxSettleWaitSeconds)
+        let safeMinWait = sanitizeDuration(minWait, default: 0.0, min: 0.0, max: safeMaxWait)
+        let safePollInterval = sanitizeDuration(pollInterval, default: 0.16, min: 0.04, max: maxSettleWaitSeconds)
+        let safeThreshold = settleThreshold.isFinite ? Swift.max(0.0, settleThreshold) : 0.008
+
         let start = now()
-        if minWait > 0 {
-            try await Task.sleep(nanoseconds: UInt64(minWait * 1_000_000_000))
+        let initialSleepNanos = nanoseconds(for: safeMinWait)
+        if initialSleepNanos > 0 {
+            try await Task.sleep(nanoseconds: initialSleepNanos)
         }
 
         var baseline = initial
@@ -973,7 +1394,7 @@ enum FrameMonitor {
         var stableCount = 0
         var samples = 0
         let neededStable = max(1, stableSamplesRequired)
-        let pollNanos = UInt64(max(0.04, pollInterval) * 1_000_000_000)
+        let pollNanos = nanoseconds(for: safePollInterval)
 
         while true {
             try Task.checkCancellation()
@@ -985,7 +1406,7 @@ enum FrameMonitor {
                 if let prev = previous {
                     let stepDiff = diffScore(from: prev, to: fp)
                     let local = focusRect.map {regionDiffScore(from: prev, to: fp, normRect: $0)} ?? 0
-                    if stepDiff <= settleThreshold && local < 0.045 && changedRegion(from: prev, to: fp) == nil {
+                    if stepDiff <= safeThreshold && local < 0.045 && changedRegion(from: prev, to: fp) == nil {
                         stableCount += 1
                     } else {
                         stableCount = 0
@@ -1005,7 +1426,7 @@ enum FrameMonitor {
                         focusRect: focusRect
                     )
                 }
-                if elapsed >= maxWait {
+                if elapsed >= safeMaxWait {
                     return makeSettleResult(
                         baseline: baseline,
                         latest: latest,
@@ -1015,7 +1436,7 @@ enum FrameMonitor {
                         focusRect: focusRect
                     )
                 }
-            } else if now() - start >= maxWait {
+            } else if now() - start >= safeMaxWait {
                 return makeSettleResult(
                     baseline: baseline,
                     latest: latest,
@@ -1026,8 +1447,8 @@ enum FrameMonitor {
                 )
             }
 
-            let remaining = maxWait - (now() - start)
-            if remaining <= 0 {
+            let remaining = safeMaxWait - (now() - start)
+            if !remaining.isFinite || remaining <= 0 {
                 return makeSettleResult(
                     baseline: baseline,
                     latest: latest,
@@ -1037,7 +1458,7 @@ enum FrameMonitor {
                     focusRect: focusRect
                 )
             }
-            let sleepNanos = min(pollNanos, UInt64(remaining * 1_000_000_000))
+            let sleepNanos = min(pollNanos, nanoseconds(for: remaining))
             if sleepNanos > 0 {
                 try await Task.sleep(nanoseconds: sleepNanos)
             }
@@ -1079,8 +1500,56 @@ enum FrameMonitor {
         )
     }
 
-    /// Changed tiles in the same 0...1000 coordinate space used by He.
+    /// High-resolution changed region (`0...1000` normalized coordinates) backed by `FrameGate`'s
+    /// dense `256 × 160` center-sampled luma grid. Reliably detects small text-entry, caret, and
+    /// label updates that a coarse 16×16 tile grid can miss.
+    static func fineChangedRegion(
+        from before: CGImage,
+        to after: CGImage,
+        threshold: Int = FrameGate.defaultThreshold
+    ) -> CGRect? {
+        guard before.width > 0, before.height > 0, after.width > 0, after.height > 0 else { return nil }
+        var gate = FrameGate(threshold: threshold)
+        guard gate.feed(before) != nil else { return nil }
+        guard let pixelRect = gate.feed(after) else { return nil }
+        return normalizePixelRect(pixelRect, width: after.width, height: after.height)
+    }
+
+    /// High-resolution changed region (`0...1000` normalized coordinates) computed directly from
+    /// two `FrameFingerprint` luma grids via `FrameGate`.
+    static func fineChangedRegion(
+        from before: FrameFingerprint,
+        to after: FrameFingerprint,
+        threshold: Int = FrameGate.defaultThreshold
+    ) -> CGRect? {
+        guard before.lumaGrid.count == FrameGate.cellCount,
+              after.lumaGrid.count == FrameGate.cellCount,
+              before.sourceWidth > 0, before.sourceHeight > 0,
+              after.sourceWidth > 0, after.sourceHeight > 0 else {
+            return nil
+        }
+        var gate = FrameGate(threshold: threshold)
+        guard gate.feed(before.lumaGrid, width: before.sourceWidth, height: before.sourceHeight) != nil else {
+            return nil
+        }
+        guard let pixelRect = gate.feed(after.lumaGrid, width: after.sourceWidth, height: after.sourceHeight) else {
+            return nil
+        }
+        return normalizePixelRect(pixelRect, width: after.sourceWidth, height: after.sourceHeight)
+    }
+
+    /// Changed region in the same 0...1000 coordinate space used by He.
+    /// Uses coarse 16×16 color tiles first, then falls back to a noise-filtered high-resolution
+    /// `FrameGate` cluster check so crisp small text/label edits are detected without triggering
+    /// on compression noise or isolated pixels.
     static func changedRegion(from before: FrameFingerprint, to after: FrameFingerprint) -> CGRect? {
+        if let coarse = coarseChangedRegion(from: before, to: after) {
+            return coarse
+        }
+        return clusteredFineChangedRegion(from: before, to: after)
+    }
+
+    private static func coarseChangedRegion(from before: FrameFingerprint, to after: FrameFingerprint) -> CGRect? {
         let size = FrameFingerprint.gridSize
         let tile = 8
         var area = CGRect.null
@@ -1093,6 +1562,88 @@ enum FrameMonitor {
         }
         let scale = 1000.0 / CGFloat(size)
         return area.isNull ? nil : area.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+    }
+
+    /// Secondary high-resolution luma cluster check on the 256×160 `FrameGate` grid.
+    /// Requires neighbor-supported high-contrast cells (`delta > secondaryLumaThreshold`) to ignore
+    /// compression noise, isolated pixel glitches, and 1px blinking carets.
+    private static func clusteredFineChangedRegion(from before: FrameFingerprint, to after: FrameFingerprint) -> CGRect? {
+        guard before.lumaGrid.count == FrameGate.cellCount,
+              after.lumaGrid.count == FrameGate.cellCount,
+              before.sourceWidth > 0, before.sourceHeight > 0,
+              after.sourceWidth > 0, after.sourceHeight > 0 else {
+            return nil
+        }
+        let limit = Self.secondaryLumaThreshold
+        guard let rough = FrameGate.changedCellBounds(from: before.lumaGrid, to: after.lumaGrid, threshold: limit) else {
+            return nil
+        }
+
+        let gw = FrameGate.gridWidth
+        let gh = FrameGate.gridHeight
+        let oversampleX = max(1.0, Double(gw) / Double(after.sourceWidth))
+        let oversampleY = max(1.0, Double(gh) / Double(after.sourceHeight))
+        let minClusterCells = max(4, Int((4.0 * oversampleX * oversampleY).rounded(.up)))
+
+        var supportedCount = 0
+        var minX = gw
+        var minY = gh
+        var maxX = -1
+        var maxY = -1
+
+        before.lumaGrid.withUnsafeBufferPointer { prevBuf in
+            after.lumaGrid.withUnsafeBufferPointer { curBuf in
+                guard let prevPtr = prevBuf.baseAddress, let curPtr = curBuf.baseAddress else { return }
+                @inline(__always)
+                func changed(_ x: Int, _ y: Int) -> Bool {
+                    let idx = y * gw + x
+                    return abs(Int(curPtr[idx]) - Int(prevPtr[idx])) > limit
+                }
+
+                for gy in rough.minY...rough.maxY {
+                    let ny0 = max(0, gy - 1)
+                    let ny1 = min(gh - 1, gy + 1)
+                    for gx in rough.minX...rough.maxX {
+                        guard changed(gx, gy) else { continue }
+                        let nx0 = max(0, gx - 1)
+                        let nx1 = min(gw - 1, gx + 1)
+                        var hasNeighbor = false
+                        neighborLoop: for ny in ny0...ny1 {
+                            for nx in nx0...nx1 {
+                                if nx == gx && ny == gy { continue }
+                                if changed(nx, ny) {
+                                    hasNeighbor = true
+                                    break neighborLoop
+                                }
+                            }
+                        }
+                        if hasNeighbor {
+                            supportedCount += 1
+                            if gx < minX { minX = gx }
+                            if gx > maxX { maxX = gx }
+                            if gy < minY { minY = gy }
+                            if gy > maxY { maxY = gy }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard supportedCount >= minClusterCells, maxX >= minX, maxY >= minY else {
+            return nil
+        }
+        return FrameGate.pixelRect(minX: minX, minY: minY, maxX: maxX, maxY: maxY, width: 1000, height: 1000)
+    }
+
+    private static func normalizePixelRect(_ rect: CGRect, width: Int, height: Int) -> CGRect? {
+        guard width > 0, height > 0, !rect.isNull, !rect.isEmpty else { return nil }
+        let scaleX = 1000.0 / CGFloat(width)
+        let scaleY = 1000.0 / CGFloat(height)
+        let x0 = max(0, min(999, (rect.minX * scaleX).rounded(.down)))
+        let y0 = max(0, min(999, (rect.minY * scaleY).rounded(.down)))
+        let x1 = max(x0 + 1, min(1000, (rect.maxX * scaleX).rounded(.up)))
+        let y1 = max(y0 + 1, min(1000, (rect.maxY * scaleY).rounded(.up)))
+        return CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
     }
 
     private static func gridDiffScore(

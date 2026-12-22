@@ -3,10 +3,94 @@ import AppKit
 
 @main
 enum Groudig {
+    private static let usageText = """
+    Usage: Groudig [options]
+      --doctor            检查辅助功能、录屏、输入监控权限与 AGY / 本地语音模型
+      --replay [path]     回放六时钟 JSONL 延迟统计（默认 ~/Library/Logs/Groudig/clocks.jsonl）
+      --mcp               启动 stdio JSON-RPC 2.0 MCP 服务
+      --check             运行离线语音与规则自检
+      --check-live        运行在线自检（含 He 联调与计算器激活）
+      -h, --help          显示此帮助信息
+    """
+
+    private static func isMacOSLaunchArg(_ arg: String) -> Bool {
+        arg.hasPrefix("-psn_") || arg == "-AppleLanguages" || arg == "-AppleLocale" || arg.hasPrefix("-NS")
+    }
+
     @MainActor static func main(){
+        let args = Array(CommandLine.arguments.dropFirst())
+        var idx = 0
+        var runCheck = false
+        var checkLive = false
+
+        while idx < args.count {
+            let arg = args[idx]
+            if arg == "--help" || arg == "-h" {
+                print(usageText)
+                exit(0)
+            }
+            if arg == "--doctor" {
+                Check.runDoctor(exitOnFinish: true)
+                return
+            }
+            if arg == "--replay" {
+                let path: String?
+                if idx + 1 < args.count {
+                    let next = args[idx + 1]
+                    if next == "--" {
+                        path = (idx + 2 < args.count) ? args[idx + 2] : nil
+                    } else {
+                        path = next
+                    }
+                } else {
+                    path = nil
+                }
+                Check.runReplay(path: path, exitOnFinish: true)
+                return
+            }
+            if arg.hasPrefix("--replay=") {
+                let raw = String(arg.dropFirst("--replay=".count))
+                Check.runReplay(path: raw.isEmpty ? nil : raw, exitOnFinish: true)
+                return
+            }
+            if arg == "--mcp" {
+                GroudigMCPServer.shared.runStdio()
+                exit(0)
+            }
+            if arg == "--check" {
+                runCheck = true
+                idx += 1
+                continue
+            }
+            if arg == "--check-live" {
+                runCheck = true
+                checkLive = true
+                idx += 1
+                continue
+            }
+            if arg == "--with-he" {
+                checkLive = true
+                idx += 1
+                continue
+            }
+            if isMacOSLaunchArg(arg) {
+                idx += 1
+                if (arg == "-AppleLanguages" || arg == "-AppleLocale" || arg.hasPrefix("-NS")),
+                   idx < args.count, !args[idx].hasPrefix("-") {
+                    idx += 1
+                }
+                continue
+            }
+            if arg.hasPrefix("-") {
+                fputs("未知参数：\(arg)\n\(usageText)\n", stderr)
+                exit(2)
+            }
+            idx += 1
+        }
+
         let app=NSApplication.shared
-        if CommandLine.arguments.contains("--check") {
-            Check.run(live:CommandLine.arguments.contains("--with-he"))
+        if runCheck {
+            Check.run(live: checkLive)
             app.run()
             return
         }
@@ -70,6 +154,11 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         let preview=submenu.addItem(withTitle:"说话时提前向 He 发送前台窗口",action:#selector(togglePreview(_:)),keyEquivalent:"")
         preview.target=self
         preview.state=session.earlyVision ? .on:.off
+        let watch=submenu.addItem(withTitle:"聆听时自动看屏（前台窗口变化时发给 He）",action:#selector(toggleWatch),keyEquivalent:"")
+        watch.target=self
+        watch.state=session.automaticWatch ? .on:.off
+        watch.toolTip="会消耗模型额度。双击 Esc 暂停至下次聆听，取消勾选可长期关闭。"
+        session.watchChanged={ [weak watch] active in watch?.state=active ? .on:.off }
         let speak=submenu.addItem(withTitle:"语音播报回复",action:#selector(toggleSpeakReplies(_:)),keyEquivalent:"")
         speak.target=self
         speak.state=session.speakReplies ? .on:.off
@@ -136,6 +225,7 @@ final class AppDelegate:NSObject,NSApplicationDelegate,NSWindowDelegate {
         session.earlyVision.toggle()
         item.state=session.earlyVision ? .on:.off
     }
+    @objc private func toggleWatch(){session.automaticWatch.toggle()}
     @objc private func toggleSpeakReplies(_ item:NSMenuItem){
         session.speakReplies.toggle()
         item.state=session.speakReplies ? .on:.off

@@ -4,17 +4,30 @@
 
 ## 核心特性
 
+- **首击与 He 思考延迟优化**：ACP 会话支持空闲静默刷新（避免多图上下文累积拖慢后续推理）、界面任务首轮直带前台窗口截图、精简提示词与 1024/1280 送图压缩；常见滚动/续滚、缩放、低风险通用快捷键、浏览器标签导航与常用文件夹打开走 1ms 本地直达指令（`InstantCommands`），零模型调用即刻响应。
+- **Freefall / Skydive 交互与 UI 升级**：
+  - **四档执行模式（`ExecutionMode`）**：支持「后台静默」「预演确认」「纯指路教学」「接管执行」一键切换。
+  - **五态 60/120fps 流体光球 & 固定胶囊**：空闲 / 聆听 / 思考 / 执行 / 提示五态 GPU 平滑过渡，说话随音量实时增亮；执行中浮窗提供一键红色急停，底部状态胶囊恒定宽度不跳动。
+  - **纯黑 Skydive 字幕 & 操作抽屉**：纯黑高对比度浮动字幕，支持 Markdown 代码块卡片一键复制与上下文快捷操作胶囊；内置最近 10 条记录抽屉（`HistoryDrawer`）与目标控件微高亮（Target Halo）。
 - **独立蓝色虚拟光标（零真实鼠标干扰）**：普通鼠标动作使用进程直达事件（`CGEvent.postToPid`）执行点击、右键、双击/三击、修饰键点击、悬停、拖拽、四向滚动与后台菜单栏操作；内置 Skydive 风格弧线出舱、发光尾迹、多步呼吸悬停与空闲自动归巢，支持慢速跟随 / 标准 / 极速三档速度。
-- **高精度视觉定位与感知帧差**：离屏截图自动叠加 Set-of-Mark（SoM）编号角标与 `0..1000` 坐标微标尺，支持 `zoom` 局部高清放大重瞄与操作前后 128×128 彩色帧差校验（`FrameMonitor`），无法定位目标窗口时停止，不向系统鼠标发送事件。窗口定位依赖 macOS 非公开符号 `CGEventSetWindowLocation`，部分应用可能忽略定向事件。
-- **多步跨应用闭环 + 实时插话纠偏（Live Steering）**：最多 12 步跨应用连续执行；任务途中开口说话或按 `⌘⇧K` 立刻冻结当前步骤、通过 `session/cancel` 与热备 ACP 会话零等待响应插话、纠偏或续跑。
+- **高精度视觉定位、256×160 `FrameGate` 与遇阻换路自愈**：离屏截图叠加 Set-of-Mark（SoM）编号角标与 `0..1000` 坐标微标尺，支持 `zoom` 局部高清放大重瞄与操作前后 128×128 彩色帧差 + 256×160 粘性基线 `FrameGate` 细粒度变动检测；内置遇阻换路多策略自愈（`FallbackStrategy`）、按应用持久化操作备注（`AppNotesStore`）、安全常用文件夹打开与自主后续盯屏（`OutcomeWatcher`），防止发送/提交类操作静默失败。窗口定位依赖 macOS 非公开符号 `CGEventSetWindowLocation`，部分应用可能忽略定向事件。
+- **多步跨应用闭环 + 实时插话纠偏（Live Steering）**：最多 12 步跨应用连续执行；支持流式行指令解析与防漂移护栏（`StreamGuard`）；任务途中开口说话或按 `⌘⇧K` 立刻冻结当前步骤、通过 `session/cancel` 与热备 ACP 会话零等待响应插话、纠偏或续跑。
 - **分步陪跑式教学（Step-by-Step Teach Mode）**：支持“一步步教我 / 带我操作”，高亮圈出每一步并监听用户完成后自动推进到下一步，随时可说“退出教学”或“剩下你帮我点”交接给助手代完成。
 - **自然语音收听、双语 Whisper 与高品质 TTS**：自适应停顿切句、本地过滤语气词/自言自语与声学远近提示；内置 `whisper-base` + 中英混杂提示词，可在设置中一键下载升级 `Small Q5_1` / `Large-v3 Turbo`；自动优选 macOS Premium/Enhanced/Siri 中文人声，并支持播报中途近场开口打断（Barge-In）。
-- **隐私防截屏护栏、一键撤销与轻量记忆**：`PrivacyShield` 在截屏前拦截密码管理器与敏感窗口标题；`ActionJournal` 支持语音或 `⌘⇧Z` 快速撤销上一步；`MemoryStore` 持久化轻量偏好并按需关联脱敏剪贴板 / Finder 选中文件。
+- **隐私防截屏护栏、密码框遮罩与一键撤销**：`PrivacyShield` 在截屏前拦截密码管理器与敏感窗口标题；`SecureFieldMask` 按需开启 `AXManualAccessibility` 并对密码框实施失败即拒（fail-closed）全黑像素遮罩；`ActionJournal` 支持语音或 `⌘⇧Z` 快速撤销上一步；`MemoryStore` 持久化轻量偏好并按需关联脱敏剪贴板 / Finder 选中文件。
+- **本地 MCP Server 与六时钟诊断工具**：支持 `--mcp` 启动受 `PrivacyShield` 与 `SafetyGuard` 保护的 stdio JSON-RPC 2.0 MCP 服务（提供 `groudig_doctor`、`groudig_observe_window`、`groudig_plan_action`、`groudig_list_routes`）；提供 `--doctor` 环境权限一键体检，以及六时钟 JSONL 延迟记录（`ActionClock`）与 `--replay` p50/p95 离线回放统计。
 - **Dock 六角形曲线进出场 & 语音/文字互切**：唤起与收起时六角形图标沿三次贝塞尔曲线往返 Dock 栏；支持语音说“转成文字模式 / 切回语音模式”一键切换，点击 Dock 图标即可在屏幕浮窗与收起停麦之间切换。
 
 ## 协同操作
 
+- He 开始语音聆听后默认自动看屏，无需单独开启。需同时开启提前发送和隐私防截屏。即使尚未说话，前台窗口截图也可能发给 He，可能包含个人信息并消耗订阅额度。隐私保护无法识别所有敏感信息。右键浮窗或从左上角 Groudig 菜单取消「聆听时自动看屏」，选择会保留到下次启动。
+- 空闲时约每秒在本机检查一次，首次画面稳定或后续明显变化并稳定时才发送，间隔至少 5 秒。观察会话只能描述画面。右键浮窗选择「显示 He 看到的内容」可查看经当前窗口复核的描述。受保护窗口会暂停观察。停麦、切换文字模式、收起到 Dock 或双击 Esc 会停止本次观察，下次开始语音聆听时自动恢复。
+
 - 「说话时提前向 He 发送前台窗口」默认开启。识别出明确的界面操作请求时，Groudig 可能在你说完前把部分转写和前台窗口截图发给 He。说完后才核对完整指令、窗口和控件，再决定是否执行。可在 Groudig 菜单中关闭提前发送。
+- 开启提前发送和自动执行时，针对明确点名的唯一控件，独立的 He 会话会先收到片段、应用名、控件列表及位置，不附截图。若后半句追加了可核对的操作，仍可复用第一步。说完后会比对转写、窗口、控件身份和画面。改口、转写冲突或目标变化时会放弃旧预判。光标预览不会向应用发送点击。
+- 开启提前发送和自动执行后，Groudig 可用备用 He 会话并行规划同一窗口内明确指定的后续操作。支持连续点击，也可以把滚动、悬停或输入和点击组合起来，例如「向下滚动，然后点击图层」或者「点击搜索框，然后输入北京天气」。后续操作一旦能从语音中识别，就可能提前发送当前转写（包括待输入文字）和控件列表。断句后发出的请求还可能包含备选转写。这一步不附加截图。
+- 每一步都会核对实际操作、新画面和控件。预判只复用当前可见的目标。按钮换位、进入新页面、任务被打断或预测不一致时，会放弃预判。预判输入只会向已聚焦的空白普通输入框写入核对过的原文，不自动清空或提交。
+- 独立光标滚动时，优先操作目标窗口中光标下方可核对的原生滚动条。无法定位可写滚动条时，向该应用单独发送滚轮事件。不同应用对后台滚轮事件的支持程度不同。
 - 执行期间会在本机连续比对目标窗口的彩色画面。界面变化时会核对目标位置，下一步把变化范围和更新后的窗口交给 He。只在规划步骤发送画面。
 - 在目标应用中按键、点击、拖动或滚动会暂停任务。说或输入「继续」后会重新查看界面。移动鼠标或操作其他应用不会中断单窗口任务。全屏任务会对任意应用的输入让行。
 - 文本优先写入已核对的普通输入框，快捷键只发送到目标进程。输入文字不占用系统剪贴板。后台操作需要应用提供可核对的窗口或控件，不支持时会停止。单独要求打开应用时仍会切到该应用。
@@ -58,8 +71,18 @@ GROUDIG_SIGN_IDENTITY=- ./build.sh
 # 或指定自己的本机代码签名证书 SHA-1 / 名称（跨更新保留 macOS 权限）
 GROUDIG_SIGN_IDENTITY="<your-codesign-identity>" ./build.sh
 
-# 运行离线自检
+# 环境权限与本地模型诊断
+./Groudig.app/Contents/MacOS/Groudig --doctor
+
+# 回放六时钟 JSONL 延迟统计（默认 ~/Library/Logs/Groudig/clocks.jsonl）
+./Groudig.app/Contents/MacOS/Groudig --replay
+
+# 启动本地 stdio MCP Server
+./Groudig.app/Contents/MacOS/Groudig --mcp
+
+# 运行离线自检与完整单元测试
 ./Groudig.app/Contents/MacOS/Groudig --check
+GROUDIG_CLOCK_LOG=off bash Test/p3-check.sh
 
 # 启动应用
 open ./Groudig.app
@@ -68,11 +91,12 @@ open ./Groudig.app
 ## 目录结构
 
 - `Sources/`：全部原生 Swift 源码
-  - `App.swift` / `VoiceStrip.swift` / `VoiceOrb.swift` / `HexFlight.swift` / `LiveLyrics.swift` / `PermissionGuide.swift`：主界面、顶栏浮窗、Dock 曲线进出场动画、实时歌词字幕与权限引导
-  - `DesktopEngine.swift` / `ActionPointer.swift` / `ScreenOverlay.swift` / `VisualGrounding.swift`：独立蓝色虚拟光标、多屏键鼠与菜单栏原语、SoM 标注/放大重瞄/帧差监测、屏幕高亮与拖拽轨迹
-  - `Session.swift` / `Helium.swift` / `Speech.swift` / `VoiceUpgrade.swift` / `WebSearch.swift` / `WebReader.swift`：双引擎语音识别、流式抢跑、ACP 协议与热备切换、自然 TTS 与 Barge-In、网页阅读器
-  - `InterfaceMemory.swift` 保存并匹配已核实的操作路线
-  - `TeachCoach.swift` / `PrivacyAndMemory.swift`：分步陪跑教学引擎、隐私防截屏护栏、操作流水撤销与跨会话记忆
-- `Resources/`：应用图标、`Info.plist` 与模型协议提示词（`desktop-guide.md`、`research.md`）
+  - `App.swift` / `VoiceStrip.swift` / `VoiceOrb.swift` / `HexFlight.swift` / `LiveLyrics.swift` / `HistoryDrawer.swift` / `ExecutionMode.swift` / `PermissionGuide.swift`：CLI 入口、四档执行模式、五态流体光球与顶栏浮窗、纯黑 Skydive 字幕与代码卡、最近 10 条记录抽屉、Dock 曲线进出场动画与权限引导
+  - `DesktopEngine.swift` / `ActionPointer.swift` / `ScreenOverlay.swift` / `VisualGrounding.swift` / `SecureFieldMask.swift` / `ScreenWatch.swift`：独立蓝色虚拟光标、Target Halo、多屏键鼠与菜单栏原语、SoM 标注/放大重瞄/256×160 `FrameGate`、密码框全黑遮罩与自动看屏
+  - `Session.swift` / `Helium.swift` / `StreamActions.swift` / `InstantCommands.swift` / `NextStepPlan.swift` / `FallbackStrategy.swift` / `OutcomeWatcher.swift` / `AppNotes.swift`：首击抢跑与并行后续规划、ACP 会话静默刷新与流式行解析、1ms 本地直达指令、遇阻换路自愈、发送/提交自主盯屏与应用备注
+  - `Speech.swift` / `VoiceUpgrade.swift` / `WebSearch.swift` / `WebReader.swift`：双引擎语音识别、自然 TTS 与 Barge-In、网页搜索与阅读器
+  - `InterfaceMemory.swift` / `TeachCoach.swift` / `PrivacyAndMemory.swift`：操作经验路线、分步陪跑教学引擎、隐私防截屏护栏、操作流水撤销与跨会话记忆
+  - `LatencyClock.swift` / `MCPServer.swift` / `Check.swift`：六时钟 JSONL 延迟记录与回放、`GroudigDoctor` 诊断与本地 stdio MCP Server
+- `Resources/`：应用图标、`Info.plist` 与模型协议提示词（`desktop-guide.md`、`ax-preview.md`、`screen-watch.md`、`research.md`）
 - `Vendor/`：内嵌离线语音引擎与模型（Vosk + whisper.cpp，含对应 LICENSE）
-- `Test/`：回放测试脚本（`replay.sh`、`Replay.swift`）与离线测试音频样本（`*.aiff`）
+- `Test/`：离线单测（`p3-check.sh`、`P3Check.swift`、`p2-check.sh`）、端到端录屏实测（`P3Live/`）与语音回放样本（`replay.sh`、`*.aiff`）

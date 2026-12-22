@@ -14,6 +14,7 @@ final class PrivacyShield: ObservableObject {
     nonisolated static let enabledDefaultsKey = "GroudigPrivacyShieldEnabled"
     nonisolated static let blockedAppsDefaultsKey = "GroudigPrivacyBlockedApps"
     nonisolated static let defaultTemporaryAllowDuration: TimeInterval = 60
+    nonisolated static let maxTemporaryAllowDuration: TimeInterval = 600
 
     @Published var enabled: Bool {
         didSet {
@@ -51,6 +52,9 @@ final class PrivacyShield: ObservableObject {
         "com.1password.1password",
         "com.apple.keychainaccess",
         "com.apple.passwords",
+        "com.apple.securityagent",
+        "com.apple.coreauthui",
+        "com.apple.loginwindow",
         "com.bitwarden.desktop",
         "org.keepassxc.keepassxc",
         "com.lastpass.lastpass",
@@ -67,6 +71,9 @@ final class PrivacyShield: ObservableObject {
         "钥匙串访问",
         "passwords",
         "密码",
+        "securityagent",
+        "coreauthui",
+        "loginwindow",
         "lastpass",
         "dashlane",
         "authy",
@@ -114,12 +121,13 @@ final class PrivacyShield: ObservableObject {
         self.customBlockedApps = Self.normalizeCustomApps(storedApps)
     }
 
-    /// Temporarily allows a specific app (by bundle ID) for `duration` seconds (default 60s).
+    /// Temporarily allows a specific app (by bundle ID) for `duration` seconds (default 60s, capped at 600s).
     func allowTemporarily(bundleID: String, duration: TimeInterval = defaultTemporaryAllowDuration) {
         let key = bundleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !key.isEmpty, duration > 0 else { return }
+        guard !key.isEmpty, duration.isFinite, duration > 0 else { return }
+        let clampedDuration = min(duration, Self.maxTemporaryAllowDuration)
         pruneExpiredTemporaryAllows()
-        temporaryAllowUntil[key] = now() + duration
+        temporaryAllowUntil[key] = now() + clampedDuration
     }
 
     /// Returns whether `bundleID` currently has an active temporary allowlist exemption.
@@ -159,17 +167,49 @@ final class PrivacyShield: ObservableObject {
     /// Checks whether capturing the target application / window should be blocked.
     /// Returns `nil` if capture is permitted, or a plain Chinese explanation if blocked.
     func blockReason(app: NSRunningApplication?, windowTitle: String) -> String? {
+        blockReason(
+            appName: app?.localizedName,
+            bundleID: app?.bundleIdentifier,
+            windowTitle: windowTitle
+        )
+    }
+
+    /// String-based privacy check reusing built-in sensitive bundle IDs, app names, custom blocked items,
+    /// and window title keywords (works even when the target app is not currently running).
+    func blockReason(appName: String?, bundleID: String?, windowTitle: String) -> String? {
         guard enabled else { return nil }
 
-        let rawBundleID = app?.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawBundleID = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let lowerBundleID = rawBundleID.lowercased()
-        if !lowerBundleID.isEmpty, isTemporarilyAllowed(bundleID: lowerBundleID) {
-            return nil
-        }
-
-        let rawAppName = app?.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawAppName = appName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let lowerAppName = rawAppName.lowercased()
         let displayApp = rawAppName.isEmpty ? rawBundleID : rawAppName
+        let trimmedTitle = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerTitle = trimmedTitle.lowercased()
+
+        // Sensitive window title keywords remain enforced even during a temporary bundle allow.
+        if !lowerTitle.isEmpty {
+            for keyword in Self.sensitiveWindowKeywords {
+                if lowerTitle.contains(keyword.lowercased()) {
+                    return "隐私保护已拦截：窗口标题包含敏感内容（\(keyword)）"
+                }
+            }
+        }
+
+        // User-customizable blocked title keywords remain enforced even during a temporary bundle allow.
+        if !lowerTitle.isEmpty {
+            for custom in customBlockedApps {
+                let needle = custom.lowercased()
+                if lowerTitle.contains(needle) {
+                    return "隐私保护已拦截：已命中自定义屏蔽项（\(custom)）"
+                }
+            }
+        }
+
+        let temporarilyAllowed = !lowerBundleID.isEmpty && isTemporarilyAllowed(bundleID: lowerBundleID)
+        if temporarilyAllowed {
+            return nil
+        }
 
         // 1. Built-in password manager / security app bundle IDs
         if !lowerBundleID.isEmpty {
@@ -189,25 +229,13 @@ final class PrivacyShield: ObservableObject {
             }
         }
 
-        // 3. User-customizable blocked apps
-        let trimmedTitle = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lowerTitle = trimmedTitle.lowercased()
+        // 3. User-customizable blocked apps (by app name or bundle ID)
         for custom in customBlockedApps {
             let needle = custom.lowercased()
             if (!lowerAppName.isEmpty && lowerAppName.contains(needle))
                 || (!lowerBundleID.isEmpty && lowerBundleID.contains(needle))
-                || (!lowerTitle.isEmpty && lowerTitle.contains(needle))
             {
                 return "隐私保护已拦截：已命中自定义屏蔽项（\(custom)）"
-            }
-        }
-
-        // 4. Sensitive window title keywords
-        if !lowerTitle.isEmpty {
-            for keyword in Self.sensitiveWindowKeywords {
-                if lowerTitle.contains(keyword.lowercased()) {
-                    return "隐私保护已拦截：窗口标题包含敏感内容（\(keyword)）"
-                }
             }
         }
 

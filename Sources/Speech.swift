@@ -46,7 +46,30 @@ enum ListeningRange:String,CaseIterable {
         switch self {case .sensitive:return 0.005;case .normal:return 0.012;case .strict:return 0.025}
     }
 }
+// The main thread may authorize one short pause for this decoder. Any new
+// voiced frame or ASR revision invalidates the authorization automatically.
+final class EndpointHint: @unchecked Sendable {
+    private let lock=NSLock()
+    private var approved:(String,Double)?
+    func allow(_ text:String, through end:Double) {
+        lock.lock();defer {lock.unlock()}
+        approved=(text,end)
+    }
+    func revoke() {
+        lock.lock();defer {lock.unlock()}
+        approved=nil
+    }
+    func matches(_ text:String, end:Double?) -> Bool {
+        lock.lock();defer {lock.unlock()}
+        guard let approved else {return false}
+        return approved.0==text && approved.1==end
+    }
+}
 struct Sample {
+    let endpoint=EndpointHint()
+    var stableFor=0.0
+    var silence=0.0
+    var shortEndpoint=false
     // Duration above each threshold before the recognizer applies gain.
     var audible=[ListeningRange:Double]()
     var speechTime=0.0
@@ -81,7 +104,7 @@ final class StreamDecoder {
     private let constrained:OpaquePointer, general:OpaquePointer
     private var snapshot=Sample()
     private var candidate:Target?,since=0.0
-    private var lastReport=0.0
+    private var lastReport=0.0, lastRevision=0.0
     private var fired=false
     private var duration=0.0, quiet=0.0, voiced=0.0, speechStart=0.0
     private var fastPrefix="",freePrefix=""
@@ -118,6 +141,12 @@ final class StreamDecoder {
         if ["停","停止","取消","算了","继续","好的","对","是的","行","不用","收起"].contains(clean) {return false}
         if clean.count<=2 {return true}
         return hesitationSuffixes.contains(where:clean.hasSuffix)
+    }
+    static func pauseLimit(_ sample:Sample) -> Double {
+        if needsPausePatience(sample.free) {return 1.38}
+        if sample.silence >= 0.27,sample.stableFor >= 0.12,
+           sample.endpoint.matches(sample.free,end:sample.lastSpeech) {return 0.28}
+        return 0.88
     }
     func feed(_ p:UnsafePointer<Int16>,_ n:Int,at t:Double)->Sample? {
         if snapshot.finished {return nil}
@@ -159,6 +188,9 @@ final class StreamDecoder {
             g=decode(general,p,n,&freePrefix)
         }
         let changed=f != snapshot.fast || g != snapshot.free
+        if g != snapshot.free {lastRevision=duration}
+        snapshot.stableFor=duration-lastRevision
+        snapshot.silence=quiet
         snapshot.fast=f;snapshot.free=g
         // The closed grammar can confuse “你去” with “取消”. Never cut off
         // a conflicting unrestricted transcript based on that guess alone.
@@ -171,10 +203,11 @@ final class StreamDecoder {
         if let next,!fired,duration-since>=0.235,snapshot.began != nil {
             fired=true;snapshot.command=next;snapshot.heardAt=now()
         }
-        let silenceLimit=Self.needsPausePatience(g) ? 1.38 : 0.88
+        let silenceLimit=Self.pauseLimit(snapshot)
         if (quiet>=silenceLimit && snapshot.began != nil) ||
            (snapshot.began != nil && duration-speechStart>=15) ||
            (snapshot.began == nil && duration>=15) {
+            snapshot.shortEndpoint=silenceLimit<0.88 && quiet>=silenceLimit
             return finish()
         }
         if changed || snapshot.command != nil || t-lastReport>=0.065 {

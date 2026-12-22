@@ -21,7 +21,7 @@ cp Resources/Info.plist "$app/"
 cp Vendor/whisper-cli "$app/MacOS/"
 sign_groudig "$app/MacOS/whisper-cli"
 cp Vendor/whisper-base.bin Vendor/whisper-*-LICENSE "$app/Resources/"
-cp Resources/desktop-guide.md Resources/research.md Resources/Groudig.icns "$app/Resources/"
+cp Resources/desktop-guide.md Resources/ax-preview.md Resources/screen-watch.md Resources/research.md Resources/Groudig.icns "$app/Resources/"
 if [ ! -f "$app/Resources/model/am/final.mdl" ]; then cp -R Vendor/model "$app/Resources/"; fi
 cp Vendor/libvosk.dylib "$app/Frameworks/"
 install_name_tool -id @executable_path/../Frameworks/libvosk.dylib "$app/Frameworks/libvosk.dylib"

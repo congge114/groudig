@@ -59,4 +59,33 @@ enum Check {
             }
         } catch {print(error.localizedDescription);exit(1)}
     }
+
+    @discardableResult
+    static func runDoctor(exitOnFinish: Bool = true) -> Int32 {
+        let report = GroudigDoctor.run()
+        print(report.formatted())
+        let code: Int32 = report.allPassed ? 0 : 1
+        if exitOnFinish { exit(code) }
+        return code
+    }
+
+    @discardableResult
+    static func runReplay(path: String? = nil, exitOnFinish: Bool = true) -> Int32 {
+        let url: URL
+        if let raw = path?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            url = URL(fileURLWithPath: (raw as NSString).expandingTildeInPath)
+        } else {
+            url = ActionClock.defaultLogURL
+        }
+        do {
+            let summary = try ClockReplay.summarizeFile(at: url)
+            print(ClockReplay.format(summary, sourcePath: url.path))
+            if exitOnFinish { exit(0) }
+            return 0
+        } catch {
+            fputs("读取时钟日志失败（\(url.path)）：\(error.localizedDescription)\n", stderr)
+            if exitOnFinish { exit(1) }
+            return 1
+        }
+    }
 }

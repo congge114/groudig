@@ -31,6 +31,26 @@ private final class PointerVisualState:ObservableObject {
     }
     /// Screen coordinate (Cocoa) of the top VoiceStrip orb where the cursor launches from & retracts into.
     var homeAnchor:CGPoint?
+    private var previewMotion:Task<Void,Never>?
+    // Drawing only. No onStep callback, mouse events, hover or press here.
+    func preview(at point:CGPoint) {
+        guard enabled else {return}
+        previewMotion?.cancel()
+        previewMotion=Task { @MainActor [weak self] in
+            guard let self,!Task.isCancelled else {return}
+            do {
+                try await self.glide(from:self.homeAnchor ?? point,to:point,label:"预览",preview:true)
+                try await Task.sleep(nanoseconds:4_000_000_000)
+                self.endPreview()
+            } catch {}
+        }
+    }
+    func endPreview(keepPosition:Bool=false) {
+        guard let previewMotion else {return}
+        previewMotion.cancel()
+        self.previewMotion=nil
+        if !keepPosition {hideImmediately()}
+    }
     private(set) var enabled = !UserDefaults.standard.bool(forKey:"GroudigHidePointer")
     weak var visibilityMenu:NSMenuItem?
     private let visual=PointerVisualState()
@@ -65,6 +85,7 @@ private final class PointerVisualState:ObservableObject {
         }
     }
     func hideImmediately(){
+        endPreview(keepPosition:true)
         hideTask?.cancel();hideTask=nil
         motion?.cancel();motion=nil
         stopHover()
@@ -73,6 +94,10 @@ private final class PointerVisualState:ObservableObject {
         alphaValue=0
         orderOut(nil)
     }
+    func flashTarget(_ rect: CGRect, tone: HaloTone, label: String = "") {
+        ScreenAnnotator.shared.showTargetHalo(rect: rect, tone: tone, label: label)
+    }
+
     /// Skydive-style gentle breathing hover state between consecutive multi-step actions.
     func setThinking(_ active:Bool,label:String="观察界面"){
         guard enabled else {return}
@@ -262,25 +287,57 @@ private struct PointerBadge:View {
                 .rotationEffect(.degrees(state.tilt),anchor:UnitPoint(x:0.12,y:0.12))
                 .offset(x:10+(state.pressed ? 1 : 0),y:10+(state.pressed ? 2 : 0))
                 .shadow(color:Color.cyan.opacity(state.pressed ? 0.85 : 0.45),radius:state.pressed ? 6 : 3,y:1)
-            HStack(spacing:4) {
+            HStack(spacing: 4) {
                 if state.thinking {
                     Circle()
                         .fill(Color.cyan)
-                        .frame(width:5,height:5)
+                        .frame(width: 5, height: 5)
                         .opacity(state.pulse ? 1.0 : 0.35)
                 }
                 Text(state.label)
-                    .font(.system(size:11,weight:.semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(0.96))
+                    .lineLimit(1)
             }
-            .padding(.horizontal,9).padding(.vertical,4)
-            .background(Color(red:0.08,green:0.26,blue:0.68).opacity(0.92),in:Capsule())
-            .overlay(Capsule().strokeBorder(Color.cyan.opacity(0.65),lineWidth:0.85))
-            .offset(x:33,y:34)
-            .opacity(state.label.isEmpty ? 0:1)
-            .scaleEffect(state.scale,anchor:.topLeading)
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(Color(red: 0.08, green: 0.11, blue: 0.17).opacity(0.86))
+                    .overlay(
+                        Capsule()
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.white.opacity(0.14), Color.clear],
+                                    startPoint: .top,
+                                    endPoint: .center
+                                )
+                            )
+                    )
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.32),
+                                Color.cyan.opacity(0.55),
+                                Color.cyan.opacity(0.18)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.85
+                    )
+            )
+            .shadow(color: .black.opacity(0.32), radius: 5, y: 2)
+            .offset(x: 33, y: 34)
+            .opacity(state.label.isEmpty ? 0 : 1)
+            .scaleEffect((state.label.isEmpty ? 0.88 : 1.0) * state.scale, anchor: .topLeading)
+            .animation(.easeOut(duration: 0.16), value: state.label.isEmpty)
         }
-        .frame(width:152,height:74,alignment:.topLeading)
+        .frame(width: 152, height: 74, alignment: .topLeading)
+        .allowsHitTesting(false)
         .shadow(color:.black.opacity(0.24),radius:state.pressed ? 1 : 2.5,y:1)
         .accessibilityHidden(true)
         .onAppear {
@@ -339,7 +396,8 @@ extension ActionPointer {
             return (node,labels[i],try self.center(node))
         }
     }
-    func glide(from origin:CGPoint,to tip:CGPoint,label:String,pressed:Bool=false) async throws {
+    func glide(from origin:CGPoint,to tip:CGPoint,label:String,pressed:Bool=false,preview:Bool=false) async throws {
+        if !preview {endPreview(keepPosition:true)}
         motion?.cancel()
         hideTask?.cancel();hideTask=nil
         stopHover()
@@ -349,7 +407,7 @@ extension ActionPointer {
         let cp=curveControl(from:startPt,to:tip)
         let dist=hypot(tip.x-startPt.x,tip.y-startPt.y)
         let baseDur=speed.glideDuration
-        let duration=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0.0 : min(baseDur*1.35,max(baseDur*0.65,baseDur*Double(dist)/520.0))
+        let duration=NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || (!freshlyDeploying && dist<3) ? 0.0 : min(baseDur*1.35,max(baseDur*0.65,baseDur*Double(dist)/520.0))
         let bankSign:Double = tip.x>=startPt.x ? 1.0 : -1.0
         visual.label=String(label.prefix(8))
         visual.pressed=pressed

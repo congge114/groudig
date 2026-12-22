@@ -12,43 +12,113 @@ typealias Obj = [String:Any]
 final class Helium {
     let queue = DispatchQueue(label:"groudig.acp",qos:.userInitiated)
     private let agent:String
-    init(research:Bool=false){agent=research ? "research":"desktop-guide"}
+    init(research:Bool=false,compact:Bool=false,observing:Bool=false){
+        agent=observing ? "screen-watch":(compact ? "ax-preview":(research ? "research":"desktop-guide"))
+    }
     private var process: Process?
     private let lock = NSLock()
-    private var input:FileHandle!
+    private let writeLock = NSLock()
+    private var input:FileHandle?
     private var output:FileHandle!
     private var pending=Data()
     private var counter=0
     private var session=""
     private var root:URL?
     private var closed=false
+    private final class CallHandle {
+        var cancelled = false
+    }
     private var activeCancelToken:Int=0
     private var inFlight=false
+    private var activeCall:CallHandle?
+    private var pendingDrainID:Int?
+    private var turnsSinceReset=0
+    private var imageTurnsSinceReset=0
+    static func shouldRotateSession(turns:Int,imageTurns:Int,maxTurns:Int=6,maxImageTurns:Int=2)->Bool {
+        let turnHit = maxTurns > 0 && turns >= maxTurns
+        let imageHit = maxImageTurns > 0 && imageTurns >= maxImageTurns
+        return imageHit || turnHit
+    }
+    private func resetTurnCounters() {
+        lock.lock()
+        turnsSinceReset=0
+        imageTurnsSinceReset=0
+        lock.unlock()
+    }
+    private func setPendingDrainID(_ id:Int?) {
+        lock.lock()
+        pendingDrainID=id
+        lock.unlock()
+    }
+    private func currentPendingDrainID()->Int? {
+        lock.lock()
+        defer {lock.unlock()}
+        return pendingDrainID
+    }
+    private func currentSessionID()->String {
+        lock.lock()
+        defer {lock.unlock()}
+        return session
+    }
+    private func setSessionID(_ sid:String) {
+        lock.lock()
+        session=sid
+        lock.unlock()
+    }
+    private func writeFrame(_ data:Data) throws {
+        writeLock.lock()
+        defer {writeLock.unlock()}
+        lock.lock()
+        let handle=closed ? nil : input
+        lock.unlock()
+        guard let handle else {throw Problem("AGY 已断开，请检查 agy 登录状态")}
+        try handle.write(contentsOf:data)
+    }
     func close() {
         lock.lock()
         closed=true
         activeCancelToken+=1
         let p=process
+        let handle=input
+        input=nil
         lock.unlock()
         if let p, p.isRunning { p.terminate() }
         queue.async { [self] in
-            try? input?.close()
+            writeLock.lock()
+            try? handle?.close()
+            writeLock.unlock()
             if let root { try? FileManager.default.removeItem(at:root) }
+        }
+    }
+    /// Atomically cancels an active turn (optionally scoped to a specific `CallHandle`)
+    /// and transmits `session/cancel` serialized through `writeLock`.
+    private func cancelTurn(ifActive targetCall:CallHandle?) {
+        lock.lock()
+        if let targetCall {
+            targetCall.cancelled=true
+            guard activeCall === targetCall else {
+                lock.unlock()
+                return
+            }
+        }
+        activeCancelToken+=1
+        let sid=session
+        let running=inFlight && !closed
+        lock.unlock()
+        guard running,!sid.isEmpty else {return}
+        if var data=try? JSONSerialization.data(withJSONObject:["jsonrpc":"2.0","method":"session/cancel","params":["sessionId":sid]]) {
+            data.append(10)
+            try? writeFrame(data)
         }
     }
     /// Immediately cancels an in-flight ACP prompt via `session/cancel` notification.
     func cancelCurrentTurn() {
+        cancelTurn(ifActive:nil)
+    }
+    private func isClosed()->Bool {
         lock.lock()
-        activeCancelToken+=1
-        let sid=session
-        let handle=input
-        let running=inFlight && !closed
-        lock.unlock()
-        guard running,!sid.isEmpty,let handle else {return}
-        if var data=try? JSONSerialization.data(withJSONObject:["jsonrpc":"2.0","method":"session/cancel","params":["sessionId":sid]]) {
-            data.append(10)
-            try? handle.write(contentsOf:data)
-        }
+        defer {lock.unlock()}
+        return closed
     }
     var isBusy:Bool {
         lock.lock()
@@ -58,10 +128,7 @@ final class Helium {
     private func send(_ obj:Obj) throws {
         var data=try JSONSerialization.data(withJSONObject:obj)
         data.append(10)
-        lock.lock()
-        let handle=input
-        lock.unlock()
-        try handle?.write(contentsOf:data)
+        try writeFrame(data)
     }
     private func line(_ deadline:Double,cancelToken:Int?=nil) throws -> Obj {
         while now()<deadline {
@@ -78,39 +145,155 @@ final class Helium {
                 continue
             }
             var fd=pollfd(fd:output.fileDescriptor,events:Int16(POLLIN),revents:0)
-            if poll(&fd,1,80) <= 0 {continue}
+            if poll(&fd,1,35) <= 0 {continue}
             let data=output.availableData
             guard !data.isEmpty else {throw Problem("AGY 已断开，请检查 agy 登录状态")}
             pending.append(data)
-            if pending.count>4_000_000 {throw Problem("ACP 消息过大")}
+            if pending.count>4_000_000 {
+                pending.removeAll(keepingCapacity:false)
+                // Discard the remainder of the oversized frame if it is already readable,
+                // then fail cleanly without poisoning subsequent calls.
+                while true {
+                    var drainFD=pollfd(fd:output.fileDescriptor,events:Int16(POLLIN),revents:0)
+                    if poll(&drainFD,1,10) <= 0 {break}
+                    let extra=output.availableData
+                    if extra.isEmpty {break}
+                    if let nl=extra.firstIndex(of:10) {
+                        let tailStart=extra.index(after:nl)
+                        if tailStart < extra.endIndex {
+                            pending.append(extra[tailStart...])
+                        }
+                        break
+                    }
+                }
+                throw Problem("ACP 消息过大")
+            }
         }
         throw Problem("AGY 响应超时，请检查网络或配额")
     }
-    private func rpc(_ method:String,_ params:Obj,cancelToken:Int?=nil,chunk:((String)->Void)?=nil) throws -> Obj {
-        counter+=1
-        try send(["jsonrpc":"2.0","id":counter,"method":method,"params":params])
-        let deadline=now()+(agent=="research" ? 55:35)
-        while true {
-            let m=try line(deadline,cancelToken:cancelToken)
-            if let name=m["method"] as? String {
-                if let id=m["id"] {
-                    try send(["jsonrpc":"2.0","id":id,"error":["code":-32601,"message":"Client capability unavailable"]])
-                } else if name=="session/update", let arg=m["params"] as? Obj, arg["sessionId"] as? String == session,
-                          let up=arg["update"] as? Obj {
-                    if up["sessionUpdate"] as? String == "agent_message_chunk",
-                          let part=up["content"] as? Obj, let text=part["text"] as? String {chunk?(text)}
+    private func resetSession() throws {
+        let dirPath = root?.path ?? FileManager.default.temporaryDirectory.path
+        let info = try rpc("session/new", ["cwd": dirPath, "mcpServers": []])
+        guard let sid = info["sessionId"] as? String else { throw Problem("AGY 会话重建失败") }
+        setSessionID(sid)
+        for (id, val) in [("model", "gemini-helium"), ("thought_level", "low")] {
+            let result = try rpc("session/set_config_option", ["sessionId": sid, "configId": id, "value": val])
+            guard let opts = result["configOptions"] as? [Obj],
+                  opts.contains(where: { $0["id"] as? String == id && $0["currentValue"] as? String == val }) else {
+                throw Problem("无法确认 Helium Low 选择")
+            }
+        }
+        resetTurnCounters()
+    }
+    func refreshSessionIfNeeded(maxTurns: Int = 6, maxImageTurns: Int = 2) {
+        lock.lock()
+        let shouldRefresh = !closed && !inFlight && pendingDrainID == nil && !session.isEmpty &&
+            Self.shouldRotateSession(
+                turns: turnsSinceReset,
+                imageTurns: imageTurnsSinceReset,
+                maxTurns: maxTurns,
+                maxImageTurns: maxImageTurns
+            )
+        lock.unlock()
+        guard shouldRefresh else { return }
+        queue.async { [self] in
+            self.lock.lock()
+            let canRun = !self.closed && !self.inFlight && self.pendingDrainID == nil && !self.session.isEmpty &&
+                Self.shouldRotateSession(
+                    turns: self.turnsSinceReset,
+                    imageTurns: self.imageTurnsSinceReset,
+                    maxTurns: maxTurns,
+                    maxImageTurns: maxImageTurns
+                )
+            guard canRun else {
+                self.lock.unlock()
+                return
+            }
+            self.inFlight = true
+            self.lock.unlock()
+            defer {
+                self.lock.lock()
+                self.inFlight = false
+                self.lock.unlock()
+            }
+            try? self.resetSession()
+        }
+    }
+    private func drainStaleTurn(maxWait: Double, cancelToken: Int?, allowSessionReset: Bool) throws {
+        guard let staleID = currentPendingDrainID() else { return }
+        let deadline = now() + maxWait
+        do {
+            while true {
+                let m = try line(deadline, cancelToken: cancelToken)
+                if let name = m["method"] as? String {
+                    if let id = m["id"] {
+                        try send(["jsonrpc": "2.0", "id": id, "error": ["code": -32601, "message": "Client capability unavailable"]])
+                    } else if name == "session/update" {
+                        continue
+                    }
+                    continue
                 }
-                continue
+                if m["id"] as? Int == staleID {
+                    setPendingDrainID(nil)
+                    return
+                }
             }
-            guard m["id"] as? Int == counter else {continue}
-            if let error=m["error"] as? Obj {
-                let reason=(error["message"] as? String ?? "").lowercased()
-                if reason.contains("cancel") {throw CancellationError()}
-                if reason.contains("auth") {throw Problem("请在终端登录 agy 后重试")}
-                if reason.contains("quota") {throw Problem("AGY 配额不足")}
-                throw Problem("AGY 调用失败（\(method)），请重连")
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let problem as Problem where problem.message.contains("超时") {
+            if allowSessionReset {
+                setPendingDrainID(nil)
+                try resetSession()
             }
-            return m["result"] as? Obj ?? [:]
+        }
+    }
+    private func rpc(_ method:String,_ params:Obj,cancelToken:Int?=nil,chunk:((String)->Void)?=nil) throws -> Obj {
+        if method=="session/prompt", currentPendingDrainID() != nil {
+            try drainStaleTurn(maxWait:1.5,cancelToken:cancelToken,allowSessionReset:true)
+        }
+        var reqParams=params
+        if method=="session/prompt" {
+            reqParams["sessionId"]=currentSessionID()
+        }
+        counter+=1
+        let sentID=counter
+        try send(["jsonrpc":"2.0","id":sentID,"method":method,"params":reqParams])
+        let deadline=now()+(agent=="research" ? 55:35)
+        let activeSID=currentSessionID()
+        do {
+            while true {
+                let m=try line(deadline,cancelToken:cancelToken)
+                if let name=m["method"] as? String {
+                    if let id=m["id"] {
+                        try send(["jsonrpc":"2.0","id":id,"error":["code":-32601,"message":"Client capability unavailable"]])
+                    } else if name=="session/update", let arg=m["params"] as? Obj, arg["sessionId"] as? String == activeSID,
+                              let up=arg["update"] as? Obj {
+                        if up["sessionUpdate"] as? String == "agent_message_chunk",
+                              let part=up["content"] as? Obj, let text=part["text"] as? String {chunk?(text)}
+                    }
+                    continue
+                }
+                guard m["id"] as? Int == sentID else {continue}
+                if let error=m["error"] as? Obj {
+                    let reason=(error["message"] as? String ?? "").lowercased()
+                    if reason.contains("cancel") {throw CancellationError()}
+                    if reason.contains("auth") {throw Problem("请在终端登录 agy 后重试")}
+                    if reason.contains("quota") {throw Problem("AGY 配额不足")}
+                    throw Problem("AGY 调用失败（\(method)），请重连")
+                }
+                return m["result"] as? Obj ?? [:]
+            }
+        } catch is CancellationError {
+            if method=="session/prompt" { setPendingDrainID(sentID) }
+            throw CancellationError()
+        } catch let problem as Problem where method=="session/prompt" && problem.message.contains("超时") {
+            setPendingDrainID(sentID)
+            cancelCurrentTurn()
+            throw problem
+        } catch let problem as Problem where method=="session/prompt" && problem.message.contains("消息过大") {
+            setPendingDrainID(sentID)
+            cancelCurrentTurn()
+            throw problem
         }
     }
     func connect(_ callback:@escaping(Result<Void,Error>)->Void) {
@@ -133,38 +316,70 @@ final class Helium {
                 env["PATH"]=bin.deletingLastPathComponent().path+":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
                 p.environment=env
                 p.standardInput=sendPipe;p.standardOutput=recvPipe;p.standardError=FileHandle.nullDevice
-                input=sendPipe.fileHandleForWriting; output=recvPipe.fileHandleForReading
+                output=recvPipe.fileHandleForReading
                 lock.lock()
                 if closed {lock.unlock();return}
-                do {try p.run();process=p;lock.unlock()} catch {lock.unlock();throw error}
+                input=sendPipe.fileHandleForWriting
+                do {try p.run();process=p;lock.unlock()} catch {input=nil;lock.unlock();throw error}
                 _=try rpc("initialize",["protocolVersion":1,"clientCapabilities":Obj(),"clientInfo":["name":"Groudig","version":"0.1"]])
                 let info=try rpc("session/new",["cwd":dir.path,"mcpServers":[]])
                 guard let sid=info["sessionId"] as? String else {throw Problem("AGY 会话创建失败")}
-                session=sid
+                setSessionID(sid)
                 for (id,val) in [("model","gemini-helium"),("thought_level","low")] {
                     let result=try rpc("session/set_config_option",["sessionId":sid,"configId":id,"value":val])
                     guard let opts=result["configOptions"] as? [Obj], opts.contains(where:{$0["id"] as? String==id && $0["currentValue"] as? String==val}) else {throw Problem("无法确认 Helium Low 选择")}
                 }
+                resetTurnCounters()
                 DispatchQueue.main.async{callback(.success(()))}
             } catch {DispatchQueue.main.async{callback(.failure(error))}}
         }
     }
     func webPrompt(_ data:Obj) async throws ->Obj {
         let body=try JSONSerialization.data(withJSONObject:data)
-        return try await withCheckedThrowingContinuation { continuation in
-            let work=DispatchWorkItem { [self] in
-                do {
-                    guard agent=="research" else {throw Problem("检索会话无效")}
-                    var text=""
-                    let response=try rpc("session/prompt",["sessionId":session,"prompt":[["type":"text","text":String(decoding:body,as:UTF8.self)]]]){text+=$0}
-                    guard response["stopReason"] as? String=="end_turn",
-                          let begin=text.firstIndex(of:"{"),let end=text.lastIndex(of:"}"),begin<end,
-                          let value=try JSONSerialization.jsonObject(with:Data(text[begin...end].utf8)) as? Obj
-                    else {throw Problem("没有收到有效的阅读结果")}
-                    continuation.resume(returning:value)
-                } catch {continuation.resume(throwing:error)}
+        let call=CallHandle()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let work=DispatchWorkItem { [self] in
+                    self.lock.lock()
+                    if call.cancelled || self.closed {
+                        self.lock.unlock()
+                        continuation.resume(throwing:CancellationError())
+                        return
+                    }
+                    let token=self.activeCancelToken
+                    self.activeCall=call
+                    self.inFlight=true
+                    self.lock.unlock()
+                    func releaseCall() {
+                        self.lock.lock()
+                        if self.activeCall === call {
+                            self.activeCall=nil
+                            self.inFlight=false
+                        }
+                        self.lock.unlock()
+                    }
+                    do {
+                        guard agent=="research" else {throw Problem("检索会话无效")}
+                        var text=""
+                        let response=try rpc("session/prompt",["sessionId":currentSessionID(),"prompt":[["type":"text","text":String(decoding:body,as:UTF8.self)]]],cancelToken:token){text+=$0}
+                        guard response["stopReason"] as? String=="end_turn",
+                              let begin=text.firstIndex(of:"{"),let end=text.lastIndex(of:"}"),begin<end,
+                              let value=try JSONSerialization.jsonObject(with:Data(text[begin...end].utf8)) as? Obj
+                        else {throw Problem("没有收到有效的阅读结果")}
+                        releaseCall()
+                        continuation.resume(returning:value)
+                    } catch {
+                        if error is CancellationError, self.currentPendingDrainID() != nil, !self.isClosed() {
+                            try? self.drainStaleTurn(maxWait:0.45,cancelToken:nil,allowSessionReset:false)
+                        }
+                        releaseCall()
+                        continuation.resume(throwing:error)
+                    }
+                }
+                queue.async(execute:work)
             }
-            queue.async(execute:work)
+        } onCancel: {
+            self.cancelTurn(ifActive:call)
         }
     }
     struct Plan {let apps:[Target];let first:Double?;let elapsed:Double}
@@ -177,19 +392,45 @@ final class Helium {
         return targets
     }
     func plan(_ transcript:String,done:[Target],callback:@escaping(Result<Plan,Error>)->Void) {
+        let call=CallHandle()
         queue.async { [self] in
+            self.lock.lock()
+            if call.cancelled || self.closed {
+                self.lock.unlock()
+                DispatchQueue.main.async{callback(.failure(CancellationError()))}
+                return
+            }
+            let token=self.activeCancelToken
+            self.activeCall=call
+            self.inFlight=true
+            self.lock.unlock()
+            func releaseCall() {
+                self.lock.lock()
+                if self.activeCall === call {
+                    self.activeCall=nil
+                    self.inFlight=false
+                }
+                self.lock.unlock()
+            }
             do {
                 let body=try JSONSerialization.data(withJSONObject:["语音转写":transcript,"已打开":done.map(\.rawValue)] as Obj)
                 let start=now()
                 var first:Double?,text=""
-                let response=try rpc("session/prompt",["sessionId":session,"prompt":[["type":"text","text":String(decoding:body,as:UTF8.self)]]]){ part in
+                let response=try rpc("session/prompt",["sessionId":currentSessionID(),"prompt":[["type":"text","text":String(decoding:body,as:UTF8.self)]]],cancelToken:token){ part in
                     if first==nil && !part.isEmpty {first=now()-start}
                     text+=part
                 }
                 guard response["stopReason"] as? String=="end_turn" else {throw Problem("He 未完成规划")}
                 let plan=Plan(apps:try Self.parse(text),first:first,elapsed:now()-start)
+                releaseCall()
                 DispatchQueue.main.async {callback(.success(plan))}
-            } catch {DispatchQueue.main.async{callback(.failure(error))}}
+            } catch {
+                if error is CancellationError, self.currentPendingDrainID() != nil, !self.isClosed() {
+                    try? self.drainStaleTurn(maxWait:0.45,cancelToken:nil,allowSessionReset:false)
+                }
+                releaseCall()
+                DispatchQueue.main.async{callback(.failure(error))}
+            }
         }
     }
 }
@@ -202,6 +443,33 @@ extension Helium {
         let h: Int?
         let label: String?
         let shape: String?
+    }
+    struct WatchSpec: Equatable, Sendable {
+        static let defaultSeconds: Double = 18
+        static let minSeconds: Double = 8
+        static let maxSeconds: Double = 45
+        static let maxGoalChars: Int = 120
+
+        let seconds: Double
+        let goal: String
+
+        static func clamped(seconds: Double?, goal: String?) -> WatchSpec {
+            let rawSec = seconds ?? defaultSeconds
+            let clampedSec = rawSec.isFinite ? min(maxSeconds, max(minSeconds, rawSec)) : defaultSeconds
+            let cleaned = (goal ?? "")
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedGoal: String
+            if cleaned.isEmpty {
+                resolvedGoal = "确认刚才的操作没有出现发送失败、提交失败或异常报错"
+            } else if cleaned.count > maxGoalChars {
+                resolvedGoal = String(cleaned.prefix(maxGoalChars - 1)) + "…"
+            } else {
+                resolvedGoal = cleaned
+            }
+            return WatchSpec(seconds: clampedSec, goal: resolvedGoal)
+        }
     }
     enum InputMode: String {
         case text, voice
@@ -232,9 +500,12 @@ extension Helium {
     }
     typealias Outcome = (decision: Decision, seconds: Double?, answered: Bool, verified: Bool)
 
+    static let maxAnswerChars = 4000
+    static let maxTypeChars = 4000
+
     // Accept only an answer envelope. Never expose a partial action or JSON syntax.
     static func answerPrefix(_ raw: String) -> String? {
-        guard raw.utf8.count <= 8192,
+        guard raw.utf8.count <= 32768,
               let start = raw.range(of: #"^\s*(?:```(?:json)?\s*)?\{\s*"action"\s*:\s*"answer"\s*,\s*"reply"\s*:\s*""#, options: .regularExpression) else { return nil }
         var escaped = false
         var value = "\""
@@ -244,14 +515,20 @@ extension Helium {
             escaped = c == "\\" && !escaped
         }
         guard let result = try? JSONDecoder().decode(String.self, from: Data((value + "\"").utf8)),
-              !result.isEmpty, result.count <= 600 else { return nil }
+              !result.isEmpty else { return nil }
+        if result.count > maxAnswerChars {
+            return String(result.prefix(maxAnswerChars - 1)) + "…"
+        }
         return result
     }
 
-    private static func extractJSON(_ raw: String) -> Data? {
+    private static func extractJSON(_ raw: String, strictEnvelope: Bool = false) -> Data? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{"), trimmed.hasSuffix("}") {
             return Data(trimmed.utf8)
+        }
+        if strictEnvelope {
+            guard LineCommandParser.isLikelyJSON(trimmed) else { return nil }
         }
         guard let start = trimmed.firstIndex(of: "{"),
               let end = trimmed.lastIndex(of: "}"),
@@ -273,6 +550,7 @@ extension Helium {
         memory: String? = nil,
         priorControl: Int? = nil,
         desktopContext: String? = nil,
+        observedUI: String? = nil,
         audioHint: String? = nil,
         lastReplyAge: Int? = nil,
         lastReply: String? = nil,
@@ -280,24 +558,45 @@ extension Helium {
         desktop: Bool = true,
         pendingQuestion: String? = nil,
         preview: Bool = false,
+        afterControl: Int? = nil,
+        afterAction: String? = nil,
         alternative: String? = nil,
         progress: [String] = [],
-        onReply: (@MainActor (String) -> Void)? = nil
+        outcomeWatch: String? = nil,
+        onWatch: (@Sendable (WatchSpec) -> Void)? = nil,
+        onReply: (@MainActor (String) -> Void)? = nil,
+        onLineAction: (@MainActor (Helium.Decision) -> Void)? = nil
     ) async throws -> Outcome {
-        try await withTaskCancellationHandler {
+        let call = CallHandle()
+        return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let work = DispatchWorkItem { [self] in
                     self.lock.lock()
+                    if call.cancelled || self.closed {
+                        self.lock.unlock()
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
                     let token = self.activeCancelToken
+                    self.activeCall = call
                     self.inFlight = true
                     self.lock.unlock()
-                    defer {
+                    func releaseCall(recordTurn: Bool = false) {
                         self.lock.lock()
-                        self.inFlight = false
+                        if recordTurn {
+                            self.turnsSinceReset += 1
+                            if image != nil {
+                                self.imageTurnsSinceReset += 1
+                            }
+                        }
+                        if self.activeCall === call {
+                            self.activeCall = nil
+                            self.inFlight = false
+                        }
                         self.lock.unlock()
                     }
+                    var completedPromptTurn = false
                     do {
-                        if Task.isCancelled { throw CancellationError() }
                         var request: Obj = [desktop ? "desktop" : "vision": task, "points": points]
                         if !controls.isEmpty { request["controls"] = controls }
                         if image != nil,let priorControl,controls.indices.contains(priorControl) {
@@ -306,6 +605,7 @@ extension Helium {
                         if let context, !context.isEmpty { request["context"] = context }
                         if let memory, !memory.isEmpty { request["memory"] = memory }
                         if let desktopContext, !desktopContext.isEmpty { request["desktopContext"] = desktopContext }
+                        if let observedUI {request["observedUI"]=observedUI}
                         if let audioHint, !audioHint.isEmpty { request["audioHint"] = audioHint }
                         if let lastReplyAge { request["lastReplyAgeSec"] = lastReplyAge }
                         if let lastReply, !lastReply.isEmpty { request["lastReply"] = lastReply }
@@ -313,20 +613,29 @@ extension Helium {
                         if let alternative { request["alternative"] = alternative }
                         if !progress.isEmpty { request["progress"] = progress }
                         if preview { request["preview"] = true }
+                        if let afterControl {request["afterControl"]=afterControl}
+                        if let afterAction {request["afterAction"]=afterAction}
                         if let pendingQuestion { request["pendingQuestion"] = pendingQuestion }
+                        if let outcomeWatch, !outcomeWatch.isEmpty { request["outcomeWatch"] = outcomeWatch }
                         let body = try JSONSerialization.data(withJSONObject: request)
                         var items = [Obj]()
                         if let image {
                             items.append(["type": "image", "data": image.base64EncodedString(), "mimeType": mimeType])
                         }
                         items.append(["type": "text", "text": String(decoding: body, as: UTF8.self)])
+                        let lineStreaming = onLineAction != nil && agent == "desktop-guide" && !preview && afterAction == nil && afterControl == nil
+                        var streamGuard = StreamGuard()
                         var text = ""
-                        let reply = try rpc("session/prompt", ["sessionId": session, "prompt": items], cancelToken: token) { chunk in
+                        let reply = try rpc("session/prompt", ["sessionId": currentSessionID(), "prompt": items], cancelToken: token) { chunk in
                             text += chunk
                             if let onReply, let value = Self.answerPrefix(text) {
                                 DispatchQueue.main.async { onReply(value) }
                             }
+                            if lineStreaming, !streamGuard.isDiverged, !LineCommandParser.isLikelyJSON(text) {
+                                _ = streamGuard.feed(chunk)
+                            }
                         }
+                        completedPromptTurn = true
                     struct Answer: Decodable {
                         let mode: String?
                         let visible: Bool?
@@ -367,12 +676,104 @@ extension Helium {
                         let app: String?
                         let reply: String?
                         let answered: Bool?
+                        let watch: Bool?
+                        let watchSeconds: Double?
+                        let watchGoal: String?
                     }
                     struct Timing: Decodable { let seconds: Double }
-                    guard reply["stopReason"] as? String == "end_turn",
-                          let jsonData = Self.extractJSON(text),
-                          let answer = try? JSONDecoder().decode(Answer.self, from: jsonData) else {
+                    guard reply["stopReason"] as? String == "end_turn" else {
                         throw Problem("He 未返回有效操作")
+                    }
+                    let strictJSON = lineStreaming
+                    let decodedJSON: (Data, Answer)? = {
+                        guard let jsonData = Self.extractJSON(text, strictEnvelope: strictJSON),
+                              let answer = try? JSONDecoder().decode(Answer.self, from: jsonData) else {
+                            return nil
+                        }
+                        if strictJSON {
+                            if desktop {
+                                guard answer.action != nil else { return nil }
+                            } else {
+                                let hasClickTarget = !(answer.clicks ?? []).isEmpty ||
+                                    !(answer.coords ?? []).isEmpty ||
+                                    (answer.x != nil && answer.y != nil)
+                                guard answer.action != nil || hasClickTarget else { return nil }
+                            }
+                        }
+                        return (jsonData, answer)
+                    }()
+                    guard let (jsonData, answer) = decodedJSON else {
+                        if lineStreaming,
+                           !streamGuard.isDiverged,
+                           !streamGuard.hasPendingGap,
+                           let decisions = LineCommandParser.parseScript(text, points: points),
+                           let lastDecision = decisions.last {
+                            _ = streamGuard.finish()
+                            if !desktop {
+                                let allClicks = decisions.allSatisfy {
+                                    if case .click = $0 { return true }
+                                    return false
+                                }
+                                guard allClicks else { throw Problem("He 未返回有效操作") }
+                            }
+                            // Only emit validated, safety-cleared decisions AFTER full script validation.
+                            // Never silently drop a risky action — if any command in the script is risky,
+                            // skip live onLineAction callbacks and let the caller's safety gate handle the return value.
+                            // For multi-command scripts, emit preceding actions via `onLineAction` so the final
+                            // returned `lastDecision` is never double-delivered to both `onLineAction` and the caller.
+                            if let onLineAction {
+                                let hasRisk = decisions.contains { LineCommandParser.riskReason(for: $0) != nil }
+                                let streamedSteps = decisions.dropLast()
+                                if !hasRisk, !streamedSteps.isEmpty {
+                                    self.lock.lock()
+                                    let aborted = call.cancelled || self.closed
+                                    self.lock.unlock()
+                                    if !aborted {
+                                        let steps = Array(streamedSteps)
+                                        DispatchQueue.main.async {
+                                            for decision in steps {
+                                                onLineAction(decision)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            releaseCall(recordTurn: true)
+                            continuation.resume(returning: (lastDecision, nil, false, false))
+                            return
+                        }
+                        throw Problem("He 未返回有效操作")
+                    }
+                    if agent=="screen-watch" {
+                        guard image != nil,let raw=try? JSONSerialization.jsonObject(with:jsonData) as? Obj,
+                              (answer.action=="answer" && Set(raw.keys)==["action","reply"]) ||
+                              (answer.action=="none" && Set(raw.keys)==["action"]) else {
+                            throw Problem("已忽略非描述性看屏结果")
+                        }
+                    } else if agent=="ax-preview" {
+                        // Check the raw response before generic click decoding can
+                        // filter bad IDs or normalize a more complex action.
+                        guard preview,image==nil,answer.action=="click",let clicks=answer.clicks,
+                              clicks.count==1,points.indices.contains(clicks[0]),
+                              let raw=try? JSONSerialization.jsonObject(with:jsonData) as? Obj,
+                              Set(raw.keys)==["action","clicks"] else {throw Problem("首击预判需要重新判断")}
+                    } else if afterAction != nil || afterControl != nil {
+                        // A speculative result must survive decoding without dropping
+                        // invalid IDs, coordinates or any part of a compound action.
+                        let plain = answer.coords==nil && answer.x==nil && answer.y==nil &&
+                            answer.right != true && answer.double != true && answer.triple != true &&
+                            (answer.clickCount ?? 1)==1 && (answer.clicksCount ?? 1)==1 &&
+                            (answer.modifiers ?? []).isEmpty && answer.submit != true && answer.clear != true
+                        let clicks=answer.clicks ?? []
+                        let click=answer.action=="click" && (1...4).contains(clicks.count) &&
+                            clicks.allSatisfy{points.indices.contains($0)} && answer.text==nil
+                        let type=answer.action=="type" && afterControl != nil && answer.id==afterControl && clicks.isEmpty &&
+                            (1...120).contains(answer.text?.count ?? 0)
+                        let hover=answer.action=="hover" && clicks.isEmpty && answer.text==nil &&
+                            answer.id.map{points.indices.contains($0)}==true
+                        let scroll=answer.action=="scroll" && clicks.isEmpty && answer.id==nil && answer.text==nil &&
+                            ["up","down","left","right"].contains(answer.direction ?? "") && (1...4).contains(answer.amount ?? 4)
+                        guard plain && (click || type || hover || scroll) else {throw Problem("后续操作需要重新判断")}
                     }
                     let timing = try? JSONDecoder().decode(Timing.self, from: jsonData)
                     let seconds = timing.map { answer.action == "answer" && $0.seconds == 0 ? 0 : min(180, max(2, $0.seconds)) }
@@ -380,13 +781,18 @@ extension Helium {
                     let verified = answer.action == "answer" && image != nil && !progress.isEmpty &&
                         (try? JSONDecoder().decode(Verification.self, from:jsonData))?.verified == true
                     func finish(_ decision: Decision) {
+                        releaseCall(recordTurn: true)
                         continuation.resume(returning: (decision, seconds, answer.answered == true, verified))
                     }
                     switch desktop ? answer.action : "click" {
                     case "answer":
                         guard let msg = answer.reply?.trimmingCharacters(in: .whitespacesAndNewlines),
-                              !msg.isEmpty, msg.count <= 600 else { throw Problem("未收到有效回答") }
-                        finish(.answer(msg))
+                              !msg.isEmpty else { throw Problem("未收到有效回答") }
+                        let finalMsg = msg.count > Self.maxAnswerChars ? (String(msg.prefix(Self.maxAnswerChars - 1)) + "…") : msg
+                        if answer.watch == true, !preview, outcomeWatch == nil, agent == "desktop-guide", seconds != 0 {
+                            onWatch?(WatchSpec.clamped(seconds: answer.watchSeconds, goal: answer.watchGoal))
+                        }
+                        finish(.answer(finalMsg))
                     case "search":
                         guard let q = answer.query?.trimmingCharacters(in: .whitespacesAndNewlines),
                               WebSearch.url(q) != nil else { throw Problem("搜索词无效") }
@@ -453,7 +859,7 @@ extension Helium {
                         let validID = answer.id.flatMap { points.indices.contains($0) ? $0 : nil }
                         let vx = answer.x.flatMap { (0...1000).contains($0) ? $0 : nil }
                         let vy = answer.y.flatMap { (0...1000).contains($0) ? $0 : nil }
-                        finish(.type(text: String(content.prefix(500)), id: validID, x: vx, y: vy, clear: answer.clear == true, submit: answer.submit == true, label: answer.label))
+                        finish(.type(text: String(content.prefix(Self.maxTypeChars)), id: validID, x: vx, y: vy, clear: answer.clear == true, submit: answer.submit == true, label: answer.label))
                     case "hotkey":
                         guard let keys = answer.keys?.trimmingCharacters(in: .whitespacesAndNewlines),
                               (1...40).contains(keys.count) else { throw Problem("快捷键无效") }
@@ -528,12 +934,45 @@ extension Helium {
                     default:
                         throw Problem("He 没有选出可验证的操作")
                     }
-                } catch { continuation.resume(throwing: error) }
+                } catch {
+                    if error is CancellationError, self.currentPendingDrainID() != nil, !self.isClosed() {
+                        try? self.drainStaleTurn(maxWait: 0.45, cancelToken: nil, allowSessionReset: false)
+                    }
+                    releaseCall(recordTurn: completedPromptTurn && !(error is CancellationError))
+                    continuation.resume(throwing: error)
+                }
                 }
                 queue.async(execute: work)
             }
         } onCancel: {
-            self.cancelCurrentTurn()
+            self.cancelTurn(ifActive: call)
         }
+    }
+
+    /// Read-only post-action visual check. Ignores any non-answer decisions so it can never trigger input.
+    func checkOutcomeWatch(
+        goal: String,
+        image: Data,
+        mimeType: String,
+        appName: String,
+        windowTitle: String,
+        elapsedSec: Int,
+        changedRegionNote: String? = nil
+    ) async throws -> OutcomeWatchVerdict {
+        var ctx = "目标应用：\(appName)\(windowTitle.isEmpty ? "" : "（\(windowTitle)）")；已过 \(max(0, elapsedSec)) 秒"
+        if let changedRegionNote, !changedRegionNote.isEmpty {
+            ctx += "；\(changedRegionNote)"
+        }
+        let outcome = try await timedDecision(
+            "只读复核刚才的操作结果，仅返回 [OK] / [PENDING] / [ISSUE] 状态",
+            image: image,
+            mimeType: mimeType,
+            points: [],
+            controls: [],
+            context: ctx,
+            outcomeWatch: goal
+        )
+        guard case .answer(let text) = outcome.decision else { return .pending }
+        return OutcomeWatchPolicy.parseVerdict(text)
     }
 }
